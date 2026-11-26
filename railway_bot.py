@@ -378,6 +378,21 @@ async def db(query, params=(), fetch=False):
         await conn.commit()
         return result
 
+async def is_user_premium(user_id: int):
+    """Foydalanuvchining Premium holatini tekshirish (Admin uchun doim bepul va cheksiz)"""
+    uid = int(user_id)
+    if ADMIN_ID and uid == ADMIN_ID:
+        return True, "unlimited"
+    user = await db("SELECT premium_until FROM users WHERE user_id=?", (uid,), fetch=True)
+    premium_until = user[0][0] if user else None
+    if premium_until:
+        try:
+            if datetime.fromisoformat(premium_until) > datetime.now():
+                return True, premium_until[:10]
+        except:
+            pass
+    return False, (premium_until[:10] if premium_until else None)
+
 # ---- Bot ----
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -809,11 +824,7 @@ async def cb_set_int(cb: types.CallbackQuery):
     
     # Premium tekshiruvi
     if interval < 60:
-        user = await db("SELECT premium_until FROM users WHERE user_id=?", (cb.from_user.id,), fetch=True)
-        is_premium = False
-        if user and user[0][0]:
-            try: is_premium = datetime.fromisoformat(user[0][0]) > datetime.now()
-            except: pass
+        is_premium, _ = await is_user_premium(cb.from_user.id)
         if not is_premium:
             return await cb.message.answer("❌ 15s va 30s intervallar faqat Premium userlar uchun. Obunani bot boshida sotib olishingiz mumkin.")
 
@@ -994,17 +1005,10 @@ async def handle_trains_api(request):
     except: return web.json_response({"trains": []})
 
 async def handle_get_subs(request):
-    uid = request.query.get("user_id")
-    user = await db("SELECT premium_until FROM users WHERE user_id=?", (int(uid),), fetch=True)
-    
-    premium_until = user[0][0] if user else None
-    is_premium = False
-    if premium_until:
-        try:
-            is_premium = datetime.fromisoformat(premium_until) > datetime.now()
-        except: pass
+    uid = int(request.query.get("user_id"))
+    is_premium, premium_until = await is_user_premium(uid)
 
-    subs = await db("SELECT id,from_st,to_st,from_code,to_code,date,check_interval,preferred_seats,max_price,auto_book,train_num,dep_time,arr_time,duration,brand FROM subscriptions WHERE user_id=? AND is_active=1", (int(uid),), fetch=True)
+    subs = await db("SELECT id,from_st,to_st,from_code,to_code,date,check_interval,preferred_seats,max_price,auto_book,train_num,dep_time,arr_time,duration,brand FROM subscriptions WHERE user_id=? AND is_active=1", (uid,), fetch=True)
     res = []
     for s in (subs or []):
         prefs = json.loads(s[7])
@@ -1016,7 +1020,7 @@ async def handle_get_subs(request):
             "auto_book": bool(s[9]),
             "train_num": s[10], "dep_time": s[11], "arr_time": s[12], "duration": s[13], "brand": s[14]
         })
-    return web.json_response({"subs": res, "is_premium": is_premium, "premium_until": premium_until[:10] if premium_until else None})
+    return web.json_response({"subs": res, "is_premium": is_premium, "premium_until": premium_until})
 
 async def handle_add_sub(request):
     try:
@@ -1024,12 +1028,7 @@ async def handle_add_sub(request):
         uid = int(b['user_id'])
         
         # Premium statusni tekshirish
-        user = await db("SELECT premium_until FROM users WHERE user_id=?", (uid,), fetch=True)
-        is_premium = False
-        if user and user[0][0]:
-            try:
-                is_premium = datetime.fromisoformat(user[0][0]) > datetime.now()
-            except: pass
+        is_premium, _ = await is_user_premium(uid)
 
         # Oddiy userlar uchun cheklovlar
         if not is_premium:
@@ -1079,11 +1078,7 @@ async def handle_update_sub(request):
         if interval < 60:
             uid = await db("SELECT user_id FROM subscriptions WHERE id=?", (sid,), fetch=True)
             if uid:
-                user = await db("SELECT premium_until FROM users WHERE user_id=?", (uid[0][0],), fetch=True)
-                is_premium = False
-                if user and user[0][0]:
-                    try: is_premium = datetime.fromisoformat(user[0][0]) > datetime.now()
-                    except: pass
+                is_premium, _ = await is_user_premium(uid[0][0])
                 if not is_premium:
                     return web.json_response({"ok": False, "error": "Premium obuna talab qilinadi."})
         

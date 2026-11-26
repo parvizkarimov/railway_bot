@@ -1769,7 +1769,11 @@
             const ps = document.getElementById('p-status');
             if (isPremium) {
                 if (premiumTimer) clearInterval(premiumTimer);
-                startPremiumCountdown(d.premium_until);
+                if (!d.premium_until || d.premium_until === 'unlimited') {
+                    ps.innerHTML = `<span>Premium: ✅</span> <span style="font-size: 14px;">👑 Admin (Cheksiz)</span>`;
+                } else {
+                    startPremiumCountdown(d.premium_until);
+                }
                 ps.style.background = 'linear-gradient(90deg, #34C759 0%, #2EA6FF 100%)';
             } else {
                 if (premiumTimer) clearInterval(premiumTimer);
