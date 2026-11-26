@@ -48,9 +48,10 @@ _payment_sessions: dict = {}
 # Barcha stansiyalar
 STATIONS = {
     "Toshkent": "2900000", "Samarqand": "2900700", "Buxoro": "2900800",
-    "Namangan": "2900940", "Andijon": "2900680", "Qoqon": "2900880",
-    "Qarshi": "2900750", "Termiz": "2900255", "Xiva": "2900172",
-    "Urgench": "2900790", "Jizzax": "2900720", "Nukus": "2900970",
+    "Navoiy": "2900930", "Namangan": "2900940", "Andijon": "2900680",
+    "Qoqon": "2900880", "Qarshi": "2900750", "Termiz": "2900255",
+    "Xiva": "2900172", "Urgench": "2900790", "Jizzax": "2900720",
+    "Nukus": "2900970",
 }
 
 # Persistent HTTP session (har API chaqiriqda yangi ulanish ochilmaydi)
