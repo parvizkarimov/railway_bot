@@ -38,6 +38,7 @@ async def send_error_to_admin(msg):
 
 # Cookie cache
 _cookie_cache = {"cookie": "", "xsrf": "", "updated": None}
+_cookie_lock = asyncio.Lock()
 COOKIE_TTL = 1500  # 25 daqiqa
 
 # To'lov jarayonidagi session'lar (xotirada, bazaga saqlanmaydi)
@@ -74,102 +75,127 @@ def get_webapp_html() -> str:
 async def cookie_refresher():
     """Orqa fonda cookielarni har 20 minutda yangilab turish"""
     while True:
+        ok = False
         try:
-            await refresh_cookie()
-            logging.info("Fon rejimida cookie yangilandi")
+            ok = await refresh_cookie()
+            if ok:
+                logging.info("Fon rejimida cookie yangilandi")
         except Exception as e:
             logging.error(f"Fon rejimida cookie yangilashda xato: {e}")
-        await asyncio.sleep(1200) # 20 daqiqa
+        # Agar muvaffaqiyatli bo'lsa 20 daqiqa, xato bo'lsa 2 daqiqadan keyin qayta urinish
+        await asyncio.sleep(1200 if ok else 120)
 
 async def refresh_cookie():
     """Playwright orqali yangi cookie olish (Optimallashtirilgan)"""
-    for attempt in range(1, 4):
-        browser = None
-        try:
-            logging.info(f"Cookie yangilash urinishi: {attempt}")
-            async with async_playwright() as p:
-                browser = await p.chromium.launch(headless=True, args=[
-                    "--no-sandbox", 
-                    "--disable-dev-shm-usage",
-                    "--disable-setuid-sandbox",
-                    "--disable-blink-features=AutomationControlled", # Anti-bot bypass
-                    "--no-first-run",
-                    "--no-zygote",
-                    "--single-process"
-                ])
-                
-                # Turli xil User-Agentlar
-                user_agents = [
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                ]
-                
-                context = await browser.new_context(
-                    user_agent=random.choice(user_agents),
-                    viewport={'width': 1280, 'height': 720}
-                )
-                page = await context.new_page()
-                
-                # Sarlavhalarni qo'shish
-                await page.set_extra_http_headers({
-                    "Accept-Language": "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7",
-                    "Upgrade-Insecure-Requests": "1"
-                })
+    async with _cookie_lock:
+        last_status = None
+        for attempt in range(1, 4):
+            browser = None
+            try:
+                logging.info(f"Cookie yangilash urinishi: {attempt}")
+                async with async_playwright() as p:
+                    browser = await p.chromium.launch(headless=True, args=[
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-setuid-sandbox",
+                        "--disable-blink-features=AutomationControlled", # Anti-bot bypass
+                        "--no-first-run",
+                        "--no-zygote",
+                        "--single-process"
+                    ])
 
-                # Timeoutni bo'lib ishlatamiz. networkidle o'rniga domcontentloaded va keyin kutish
-                try:
-                    response = await page.goto("https://eticket.railway.uz/api/v1/csrf-token", 
-                                             wait_until="networkidle", 
-                                             timeout=40000)
-                    
-                    if response and response.status == 403:
-                        logging.warning(f"Urinish {attempt}: 403 Forbidden. IP bloklangan bo'lishi mumkin.")
-                        if attempt == 3:
-                            await send_error_to_admin("Playwright: 403 Forbidden (Blok). IP manzilingiz Railway tomonidan bloklangan.")
+                    # Turli xil User-Agentlar
+                    user_agents = [
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                    ]
+
+                    context = await browser.new_context(
+                        user_agent=random.choice(user_agents),
+                        viewport={'width': 1280, 'height': 720}
+                    )
+                    page = await context.new_page()
+
+                    # Sarlavhalarni qo'shish
+                    await page.set_extra_http_headers({
+                        "Accept-Language": "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7",
+                        "Upgrade-Insecure-Requests": "1"
+                    })
+
+                    try:
+                        response = await page.goto(
+                            "https://eticket.railway.uz/api/v1/csrf-token",
+                            wait_until="domcontentloaded",
+                            timeout=40000
+                        )
+                        last_status = response.status if response else None
+
+                        if last_status == 403:
+                            logging.warning(f"Urinish {attempt}: 403 Forbidden. IP bloklangan bo'lishi mumkin.")
+                            if attempt == 3:
+                                await send_error_to_admin("Playwright: 403 Forbidden (Blok). IP manzilingiz Railway tomonidan bloklangan.")
+                            await browser.close()
+                            await asyncio.sleep(random.uniform(5, 10))
+                            continue
+
+                        if last_status and last_status >= 500:
+                            logging.warning(f"Urinish {attempt}: Railway serveri HTTP {last_status} qaytardi (vaqtinchalik nosozlik).")
+                            await browser.close()
+                            if attempt == 3:
+                                await send_error_to_admin(
+                                    f"eticket.railway.uz vaqtincha ishlamayapti (HTTP {last_status}). "
+                                    f"Sayt tiklanganda cookie avtomatik yangilanadi."
+                                )
+                            else:
+                                await asyncio.sleep(attempt * 5)
+                            continue
+
+                    except Exception as e:
+                        logging.error(f"Urinish {attempt} goto xato: {e}")
                         await browser.close()
-                        await asyncio.sleep(random.uniform(5, 10))
+                        if attempt == 3:
+                            await send_error_to_admin(f"eticket.railway.uz ga ulanishda xato (timeout/tarmoq): {e}")
+                        else:
+                            await asyncio.sleep(attempt * 3)
                         continue
 
-                except Exception as e:
-                    logging.error(f"Urinish {attempt} goto xato: {e}")
+                    # Kuting, toki XSRF-TOKEN cookie paydo bo'lguncha (max 10 soniya)
+                    cookie_str = ""
+                    xsrf = ""
+                    for _ in range(5):
+                        cookies = await context.cookies()
+                        cookie_str = "; ".join([f"{c['name']}={c['value']}" for c in cookies])
+                        xsrf = unquote(next((c["value"] for c in cookies if c["name"].upper() == "XSRF-TOKEN"), ""))
+                        if xsrf:
+                            break
+                        await asyncio.sleep(2)
+
                     await browser.close()
-                    await asyncio.sleep(2)
-                    continue
 
-                # Kuting, toki XSRF-TOKEN cookie paydo bo'lguncha (max 20 soniya)
-                cookie_str = ""
-                xsrf = ""
-                for _ in range(10):
-                    cookies = await context.cookies()
-                    cookie_str = "; ".join([f"{c['name']}={c['value']}" for c in cookies])
-                    xsrf = unquote(next((c["value"] for c in cookies if c["name"].upper() == "XSRF-TOKEN"), ""))
-                    if xsrf:
-                        break
-                    await asyncio.sleep(2)
-                
-                await browser.close()
+                    if cookie_str and xsrf:
+                        _cookie_cache["cookie"] = cookie_str
+                        _cookie_cache["xsrf"] = xsrf
+                        _cookie_cache["updated"] = datetime.now()
+                        logging.info(f"Cookie muvaffaqiyatli yangilandi (Urinish {attempt})")
+                        return True
+                    else:
+                        logging.warning(f"Urinish {attempt}: Cookie yoki XSRF topilmadi (HTTP {last_status}).")
+                        if attempt == 3:
+                            await send_error_to_admin(
+                                f"Cookie yoki XSRF token olinmadi (HTTP {last_status}). "
+                                f"Sayt vaqtincha nosoz yoki strukturasi o'zgargan bo'lishi mumkin."
+                            )
+                        await asyncio.sleep(attempt * 3)
 
-                if cookie_str and xsrf:
-                    _cookie_cache["cookie"] = cookie_str
-                    _cookie_cache["xsrf"] = xsrf
-                    _cookie_cache["updated"] = datetime.now()
-                    logging.info(f"Cookie muvaffaqiyatli yangilandi (Urinish {attempt})")
-                    return True
-                else:
-                    logging.warning(f"Urinish {attempt}: Cookie yoki XSRF topilmadi.")
-                    if attempt == 3:
-                        await send_error_to_admin("Cookie yoki XSRF token olinmadi. Sayt strukturasi o'zgargan bo'lishi mumkin.")
-                    await asyncio.sleep(2)
-                    
-        except Exception as e:
-            logging.error(f"Playwright fatal error (Urinish {attempt}): {e}")
-            if browser:
-                try: await browser.close()
-                except: pass
-            await asyncio.sleep(2)
+            except Exception as e:
+                logging.error(f"Playwright fatal error (Urinish {attempt}): {e}")
+                if browser:
+                    try: await browser.close()
+                    except: pass
+                await asyncio.sleep(3)
 
-    return False
+        return False
 
 async def get_cookie(force=False):
     if (not force and _cookie_cache["cookie"] and _cookie_cache["updated"] and
