@@ -125,7 +125,7 @@ async def refresh_cookie():
 
                     try:
                         response = await page.goto(
-                            "https://eticket.railway.uz/api/v1/csrf-token",
+                            "https://eticket.uzrailpass.uz/api/v1/csrf-token",
                             wait_until="domcontentloaded",
                             timeout=40000
                         )
@@ -144,7 +144,7 @@ async def refresh_cookie():
                             await browser.close()
                             if attempt == 3:
                                 await send_error_to_admin(
-                                    f"eticket.railway.uz vaqtincha ishlamayapti (HTTP {last_status}). "
+                                    f"eticket.uzrailpass.uz vaqtincha ishlamayapti (HTTP {last_status}). "
                                     f"Sayt tiklanganda cookie avtomatik yangilanadi."
                                 )
                             else:
@@ -155,7 +155,7 @@ async def refresh_cookie():
                         logging.error(f"Urinish {attempt} goto xato: {e}")
                         await browser.close()
                         if attempt == 3:
-                            await send_error_to_admin(f"eticket.railway.uz ga ulanishda xato (timeout/tarmoq): {e}")
+                            await send_error_to_admin(f"eticket.uzrailpass.uz ga ulanishda xato (timeout/tarmoq): {e}")
                         else:
                             await asyncio.sleep(attempt * 3)
                         continue
@@ -206,7 +206,7 @@ async def get_cookie(force=False):
 
 
 async def check_trains(from_code, to_code, date, _retry=0):
-    url = "https://eticket.railway.uz/api/v3/handbook/trains/list"
+    url = "https://eticket.uzrailpass.uz/api/v3/handbook/trains/list"
     cookie, xsrf = await get_cookie()
     headers = {
         "Accept": "application/json, text/plain, */*",
@@ -215,8 +215,8 @@ async def check_trains(from_code, to_code, date, _retry=0):
         "Cookie": cookie,
         "X-Xsrf-Token": xsrf,
         "Device-Type": "BROWSER",
-        "Origin": "https://eticket.railway.uz",
-        "Referer": "https://eticket.railway.uz/uz/pages/trains-page",
+        "Origin": "https://eticket.uzrailpass.uz",
+        "Referer": "https://eticket.uzrailpass.uz/uz/pages/trains-page",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Sec-Ch-Ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
         "Sec-Ch-Ua-Mobile": "?0",
@@ -897,7 +897,7 @@ async def process_subscription(sub, now):
             f"📅 <b>Sana:</b> {s_date}\n\n"
             f"{found_text}"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"🎫 <b>Sotib olish:</b> https://eticket.railway.uz"
+            f"🎫 <b>Sotib olish:</b> https://eticket.uzrailpass.uz"
         )
         try: 
             await bot.send_message(uid, msg, parse_mode="HTML")
@@ -1180,7 +1180,7 @@ async def verify_railway_login(login, password):
 
             # 1. Sahifani ochish
             await page.goto(
-                "https://eticket.railway.uz/uz/auth/login",
+                "https://eticket.uzrailpass.uz/uz/auth/login",
                 timeout=60000,
                 wait_until="domcontentloaded"
             )
@@ -1393,7 +1393,7 @@ async def run_auto_booking(sub_id, passenger_data=None):
         try:
             # ── 1. LOGIN ─────────────────────────────────────────────────
             await bot.send_message(uid, "1️⃣ Saytga kirilmoqda...")
-            await page.goto("https://eticket.railway.uz/uz/auth/login", timeout=60000, wait_until="domcontentloaded")
+            await page.goto("https://eticket.uzrailpass.uz/uz/auth/login", timeout=60000, wait_until="domcontentloaded")
             await page.wait_for_timeout(3000)
             
             await page.evaluate("""
@@ -1434,7 +1434,7 @@ async def run_auto_booking(sub_id, passenger_data=None):
             if '-' in date:
                 p = date.split('-')
                 search_date = f"{p[2]}.{p[1]}.{p[0]}"
-            url = f"https://eticket.railway.uz/uz/pages/trains-page?date={search_date}&from={f_code}&to={t_code}"
+            url = f"https://eticket.uzrailpass.uz/uz/pages/trains-page?date={search_date}&from={f_code}&to={t_code}"
             await page.goto(url, timeout=60000, wait_until="domcontentloaded")
             
             try:
