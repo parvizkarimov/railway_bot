@@ -36,11 +36,17 @@ async def send_error_to_admin(msg):
     except:
         logging.error(f"Admin xabar yuborishda xato: {msg}")
 
-# Cookie cache
+# Cookie cache & API rate-limit protection
 _cookie_cache = {"cookie": "", "xsrf": "", "updated": None, "ua": ""}
 _last_api_error = ""
 _cookie_lock = asyncio.Lock()
-COOKIE_TTL = 1500  # 25 daqiqa
+_api_rate_lock = asyncio.Lock()
+_last_api_req_ts = 0.0
+_rate_limit_until = 0.0
+_trains_cache: dict = {}  # {(from_code, to_code, date): (timestamp, data)}
+TRAINS_CACHE_TTL = 20     # 20 soniya kesh (bir xil yo'nalishga qayta so'rov yubormaslik uchun)
+API_MIN_INTERVAL = 1.5    # So'rovlar orasida kamida 1.5 soniya kutish
+COOKIE_TTL = 1500         # 25 daqiqa
 
 # To'lov jarayonidagi session'lar (xotirada, bazaga saqlanmaydi)
 # { user_id: { 'page': playwright_page, 'browser': browser, 'sub_id': int } }
@@ -210,8 +216,23 @@ async def get_cookie(force=False):
 
 
 async def check_trains(from_code, to_code, date, _retry=0):
-    global _last_api_error
+    global _last_api_error, _last_api_req_ts, _rate_limit_until
     _last_api_error = ""
+    cache_key = (str(from_code), str(to_code), str(date))
+
+    # 1. Keshni tekshirish (20 soniya ichida olingan bo'lsa qayta so'rov yubormaymiz)
+    cached = _trains_cache.get(cache_key)
+    if cached and (time.time() - cached[0]) < TRAINS_CACHE_TTL:
+        return cached[1]
+
+    # 2. 429 cooldown tekshiruvi — limit tiklanguncha serverni bezovta qilmaymiz
+    now_ts = time.time()
+    if now_ts < _rate_limit_until:
+        wait_left = int(_rate_limit_until - now_ts) + 1
+        _last_api_error = f"So'rovlar limiti (429). {wait_left} soniyadan keyin qayta urinib ko'ring."
+        logging.warning(f"check_trains: 429 cooldown faol ({wait_left}s qoldi)")
+        return None
+
     url = "https://eticket.uzrailpass.uz/api/v3/handbook/trains/list"
     cookie, xsrf = await get_cookie()
     if not cookie or not xsrf:
@@ -235,26 +256,61 @@ async def check_trains(from_code, to_code, date, _retry=0):
         "Sec-Fetch-Site": "same-origin",
     }
     payload = {"directions": {"forward": {"date": date, "depStationCode": from_code, "arvStationCode": to_code}}}
+
+    status = None
+    body_preview = ""
+    retry_after_hdr = None
     try:
-        session = await get_http_session()
-        async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as r:
-            if r.status == 200:
-                return await r.json(content_type=None)
-            body_preview = (await r.text())[:200]
-            if r.status in (401, 403, 419) and _retry < 2:
-                logging.warning(f"API: HTTP {r.status} (retry {_retry+1}) — cookie yangilanmoqda. Body: {body_preview}")
-                await get_cookie(force=True)
-                return await check_trains(from_code, to_code, date, _retry=_retry+1)
-            elif r.status in (502, 503, 504) and _retry < 1:
-                logging.warning(f"API: HTTP {r.status} (vaqtinchalik nosozlik) — qayta urinilmoqda...")
-                await asyncio.sleep(2)
-                return await check_trains(from_code, to_code, date, _retry=_retry+1)
-            else:
-                _last_api_error = f"API xatosi (HTTP {r.status})"
-                logging.warning(f"API status xatosi: HTTP {r.status} | Body: {body_preview}")
+        async with _api_rate_lock:
+            # Lock olgandan keyin yana keshni tekshiramiz (parallel so'rovlar bitta so'rovdan foydalanadi)
+            cached = _trains_cache.get(cache_key)
+            if cached and (time.time() - cached[0]) < TRAINS_CACHE_TTL:
+                return cached[1]
+            if time.time() < _rate_limit_until:
+                wait_left = int(_rate_limit_until - time.time()) + 1
+                _last_api_error = f"So'rovlar limiti (429). {wait_left} soniyadan keyin qayta urinib ko'ring."
+                return None
+
+            # So'rovlar orasida kamida API_MIN_INTERVAL (1.5s) pauza
+            elapsed = time.time() - _last_api_req_ts
+            if elapsed < API_MIN_INTERVAL:
+                await asyncio.sleep(API_MIN_INTERVAL - elapsed)
+            _last_api_req_ts = time.time()
+
+            session = await get_http_session()
+            async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as r:
+                status = r.status
+                if status == 200:
+                    data = await r.json(content_type=None)
+                    if len(_trains_cache) > 200:
+                        _trains_cache.clear()
+                    _trains_cache[cache_key] = (time.time(), data)
+                    return data
+                retry_after_hdr = r.headers.get("Retry-After")
+                body_preview = (await r.text())[:200]
     except Exception as e:
         _last_api_error = f"Ulanish xatosi: {type(e).__name__}"
         logging.error(f"check_trains xato: {e}")
+        return None
+
+    if status == 429:
+        cooldown = 45
+        if retry_after_hdr and retry_after_hdr.isdigit():
+            cooldown = max(15, min(int(retry_after_hdr), 120))
+        _rate_limit_until = time.time() + cooldown
+        _last_api_error = f"Ko'p so'rov yuborildi (429). {cooldown} soniyadan keyin qayta urinib ko'ring."
+        logging.warning(f"API: HTTP 429 Too Many Requests — {cooldown}s pauza. Retry-After={retry_after_hdr} | Body: {body_preview}")
+    elif status in (401, 403, 419) and _retry < 2:
+        logging.warning(f"API: HTTP {status} (retry {_retry+1}) — cookie yangilanmoqda. Body: {body_preview}")
+        await get_cookie(force=True)
+        return await check_trains(from_code, to_code, date, _retry=_retry+1)
+    elif status in (502, 503, 504) and _retry < 1:
+        logging.warning(f"API: HTTP {status} (vaqtinchalik nosozlik) — qayta urinilmoqda...")
+        await asyncio.sleep(2)
+        return await check_trains(from_code, to_code, date, _retry=_retry+1)
+    else:
+        _last_api_error = f"API xatosi (HTTP {status})"
+        logging.warning(f"API status xatosi: HTTP {status} | Body: {body_preview}")
     return None
 
 def parse_trains(data):
@@ -939,15 +995,23 @@ async def process_subscription(sub, now):
 
 async def checker():
     await asyncio.sleep(10)
-    # Bir vaqtning o'zida ko'p so'rov yubormaslik uchun limit (semaphore)
-    sem = asyncio.Semaphore(3) 
+    # 429 rate-limit oldini olish uchun so'rovlarni ketma-ket (1 tadan) yuboramiz
+    sem = asyncio.Semaphore(1)
 
     async def throttled_process(sub, now):
+        if time.time() < _rate_limit_until:
+            return
         async with sem:
+            if time.time() < _rate_limit_until:
+                return
             await process_subscription(sub, now)
 
     while True:
         try:
+            if time.time() < _rate_limit_until:
+                await asyncio.sleep(5)
+                continue
+
             now = int(time.time())
             subs = await db("SELECT id, user_id, from_st, to_st, from_code, to_code, date, check_interval, preferred_seats, max_price, train_num, auto_book FROM subscriptions WHERE is_active=1 AND (last_checked + check_interval) <= ?", (now,), fetch=True)
             
