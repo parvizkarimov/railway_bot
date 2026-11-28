@@ -37,7 +37,8 @@ async def send_error_to_admin(msg):
         logging.error(f"Admin xabar yuborishda xato: {msg}")
 
 # Cookie cache
-_cookie_cache = {"cookie": "", "xsrf": "", "updated": None}
+_cookie_cache = {"cookie": "", "xsrf": "", "updated": None, "ua": ""}
+_last_api_error = ""
 _cookie_lock = asyncio.Lock()
 COOKIE_TTL = 1500  # 25 daqiqa
 
@@ -111,9 +112,10 @@ async def refresh_cookie():
                         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                     ]
+                    chosen_ua = random.choice(user_agents)
 
                     context = await browser.new_context(
-                        user_agent=random.choice(user_agents),
+                        user_agent=chosen_ua,
                         viewport={'width': 1280, 'height': 720}
                     )
                     page = await context.new_page()
@@ -177,6 +179,7 @@ async def refresh_cookie():
                     if cookie_str and xsrf:
                         _cookie_cache["cookie"] = cookie_str
                         _cookie_cache["xsrf"] = xsrf
+                        _cookie_cache["ua"] = chosen_ua
                         _cookie_cache["updated"] = datetime.now()
                         logging.info(f"Cookie muvaffaqiyatli yangilandi (Urinish {attempt})")
                         return True
@@ -207,8 +210,16 @@ async def get_cookie(force=False):
 
 
 async def check_trains(from_code, to_code, date, _retry=0):
+    global _last_api_error
+    _last_api_error = ""
     url = "https://eticket.uzrailpass.uz/api/v3/handbook/trains/list"
     cookie, xsrf = await get_cookie()
+    if not cookie or not xsrf:
+        _last_api_error = "Cookie/XSRF olinmadi"
+        logging.warning("check_trains: cookie yoki xsrf bo'sh")
+        return None
+
+    ua = _cookie_cache.get("ua") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     headers = {
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7",
@@ -218,10 +229,7 @@ async def check_trains(from_code, to_code, date, _retry=0):
         "Device-Type": "BROWSER",
         "Origin": "https://eticket.uzrailpass.uz",
         "Referer": "https://eticket.uzrailpass.uz/uz/pages/trains-page",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Sec-Ch-Ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-        "Sec-Ch-Ua-Mobile": "?0",
-        "Sec-Ch-Ua-Platform": '"Windows"',
+        "User-Agent": ua,
         "Sec-Fetch-Dest": "empty",
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Site": "same-origin",
@@ -232,15 +240,20 @@ async def check_trains(from_code, to_code, date, _retry=0):
         async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as r:
             if r.status == 200:
                 return await r.json(content_type=None)
-            elif r.status == 403:
-                logging.warning("API: 403 Forbidden — IP bloklangan yoki cookie eskirgan")
-                await get_cookie(force=True)
-            elif r.status in (401, 419) and _retry < 2:
+            body_preview = (await r.text())[:200]
+            if r.status in (401, 403, 419) and _retry < 2:
+                logging.warning(f"API: HTTP {r.status} (retry {_retry+1}) — cookie yangilanmoqda. Body: {body_preview}")
                 await get_cookie(force=True)
                 return await check_trains(from_code, to_code, date, _retry=_retry+1)
+            elif r.status in (502, 503, 504) and _retry < 1:
+                logging.warning(f"API: HTTP {r.status} (vaqtinchalik nosozlik) — qayta urinilmoqda...")
+                await asyncio.sleep(2)
+                return await check_trains(from_code, to_code, date, _retry=_retry+1)
             else:
-                logging.warning(f"API status xatosi: {r.status}")
+                _last_api_error = f"API xatosi (HTTP {r.status})"
+                logging.warning(f"API status xatosi: HTTP {r.status} | Body: {body_preview}")
     except Exception as e:
+        _last_api_error = f"Ulanish xatosi: {type(e).__name__}"
         logging.error(f"check_trains xato: {e}")
     return None
 
@@ -972,7 +985,9 @@ async def handle_trains_api(request):
         t_date = body.get("date")
         
         result = await check_trains(f_code, t_code, t_date)
-        trains = parse_trains(result) if result else []
+        if result is None:
+            return web.json_response({"trains": [], "error": _last_api_error or "Railway serveri javob bermadi"})
+        trains = parse_trains(result)
         
         # Jaloliddin Manguberdi poyezdini qo'shish (agar yo'q bo'lsa)
         jm_found = any("jaloliddin" in str(t.get("brand", "")).lower() or "manguberdi" in str(t.get("brand", "")).lower() or "156" in str(t.get("number", "")) or "155" in str(t.get("number", "")) for t in trains)
@@ -1003,7 +1018,9 @@ async def handle_trains_api(request):
                 c["price"] = get_car_price(c)
                 
         return web.json_response({"trains": trains})
-    except: return web.json_response({"trains": []})
+    except Exception as e:
+        logging.exception(f"handle_trains_api xato: {e}")
+        return web.json_response({"trains": [], "error": str(e)})
 
 async def handle_get_subs(request):
     uid = int(request.query.get("user_id"))
