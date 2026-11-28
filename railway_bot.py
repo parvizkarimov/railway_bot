@@ -1,4 +1,4 @@
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 import asyncio
 import aiohttp
 import random
@@ -24,6 +24,18 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0").strip() or 0)
 WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 PORT = int(os.getenv("PORT", 8080))
+PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
+
+def get_playwright_proxy():
+    if not PROXY_URL:
+        return None
+    u = urlparse(PROXY_URL)
+    cfg = {"server": f"{u.scheme}://{u.hostname}:{u.port}" if u.port else f"{u.scheme}://{u.hostname}"}
+    if u.username:
+        cfg["username"] = unquote(u.username)
+    if u.password:
+        cfg["password"] = unquote(u.password)
+    return cfg
 
 if not BOT_TOKEN:
     print("❌ ERROR: BOT_TOKEN topilmadi! Railway Variables bo'limini tekshiring.")
@@ -102,15 +114,22 @@ async def refresh_cookie():
             try:
                 logging.info(f"Cookie yangilash urinishi: {attempt}")
                 async with async_playwright() as p:
-                    browser = await p.chromium.launch(headless=True, args=[
-                        "--no-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--disable-setuid-sandbox",
-                        "--disable-blink-features=AutomationControlled", # Anti-bot bypass
-                        "--no-first-run",
-                        "--no-zygote",
-                        "--single-process"
-                    ])
+                    launch_kwargs = {
+                        "headless": True,
+                        "args": [
+                            "--no-sandbox",
+                            "--disable-dev-shm-usage",
+                            "--disable-setuid-sandbox",
+                            "--disable-blink-features=AutomationControlled", # Anti-bot bypass
+                            "--no-first-run",
+                            "--no-zygote",
+                            "--single-process"
+                        ]
+                    }
+                    pw_proxy = get_playwright_proxy()
+                    if pw_proxy:
+                        launch_kwargs["proxy"] = pw_proxy
+                    browser = await p.chromium.launch(**launch_kwargs)
 
                     # Turli xil User-Agentlar
                     user_agents = [
@@ -278,7 +297,7 @@ async def check_trains(from_code, to_code, date, _retry=0):
             _last_api_req_ts = time.time()
 
             session = await get_http_session()
-            async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as r:
+            async with session.post(url, json=payload, headers=headers, proxy=PROXY_URL, timeout=aiohttp.ClientTimeout(total=30)) as r:
                 status = r.status
                 if status == 200:
                     data = await r.json(content_type=None)
