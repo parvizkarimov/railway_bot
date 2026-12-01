@@ -2010,6 +2010,36 @@ async def get_centrum_meridian() -> list:
         logging.warning(f"get_centrum_meridian xato: {e}")
     return _meridian_cache["data"]
 
+# Ichki reyslarning o'rtacha parvoz davomiyligi (daqiqada, qo'nish vaqtini hisoblash uchun)
+DOMESTIC_FLIGHT_MINS = {
+    frozenset(("TAS", "SKD")): 55,
+    frozenset(("TAS", "BHK")): 75,
+    frozenset(("TAS", "UGC")): 95,
+    frozenset(("TAS", "NCU")): 105,
+    frozenset(("TAS", "FEG")): 50,
+    frozenset(("TAS", "NMA")): 50,
+    frozenset(("TAS", "AZN")): 55,
+    frozenset(("TAS", "TMJ")): 80,
+    frozenset(("TAS", "KSQ")): 65,
+    frozenset(("TAS", "NVI")): 65,
+    frozenset(("SKD", "BHK")): 45,
+    frozenset(("SKD", "UGC")): 75,
+    frozenset(("BHK", "UGC")): 55,
+}
+
+def _calc_arr_and_dur(dep_time: str, f_iata: str, t_iata: str):
+    if not dep_time or ":" not in dep_time:
+        return "", ""
+    mins = DOMESTIC_FLIGHT_MINS.get(frozenset((f_iata, t_iata)), 70)
+    try:
+        h, m = map(int, dep_time.split(":")[:2])
+        total = (h * 60 + m + mins) % (24 * 60)
+        arr = f"{total // 60:02d}:{total % 60:02d}"
+        dur = f"{mins // 60}h {mins % 60}m" if mins >= 60 and mins % 60 else (f"{mins // 60}h" if mins >= 60 else f"{mins}m")
+        return arr, dur
+    except Exception:
+        return "", ""
+
 async def fetch_centrum_air_day(f_iata: str, t_iata: str, iso_date: str) -> list:
     """Centrum Air (centrum-air.com/api/lowest-price) dan aniq kun reysini olish"""
     flights = []
@@ -2059,8 +2089,9 @@ async def fetch_centrum_air_day(f_iata: str, t_iata: str, iso_date: str) -> list
             fn_raw = str(fl.get("flightNo") or "").strip()
             fn_digits = re.sub(r"\D", "", fn_raw).lstrip("0")
 
-            # Meridian jadvalidan qo'nish vaqtini qidiramiz
+            # Meridian jadvalidan qo'nish vaqtini qidiramiz; topilmasa standart parvoz vaqtidan hisoblaymiz
             arr_time = ""
+            duration = ""
             for mf in meridian:
                 if mf.get("departure") == f_iata and mf.get("arrival") == t_iata:
                     mf_num = re.sub(r"\D", "", str(mf.get("flight") or "")).lstrip("0")
@@ -2072,12 +2103,24 @@ async def fetch_centrum_air_day(f_iata: str, t_iata: str, iso_date: str) -> list
                                 arr_time = arr_local.split(" ")[1][:5]
                                 break
 
+            if not arr_time and dep_time:
+                arr_time, duration = _calc_arr_and_dur(dep_time, f_iata, t_iata)
+            elif dep_time and arr_time:
+                try:
+                    dh, dm = map(int, dep_time.split(":"))
+                    ah, am = map(int, arr_time.split(":"))
+                    diff = (ah * 60 + am - (dh * 60 + dm)) % (24 * 60)
+                    if diff > 0:
+                        duration = f"{diff // 60}h {diff % 60}m" if diff >= 60 and diff % 60 else (f"{diff // 60}h" if diff >= 60 else f"{diff}m")
+                except Exception:
+                    pass
+
             flights.append({
                 "airline": "Centrum Air",
                 "flight_no": fn_raw or "C6",
                 "dep_time": dep_time,
                 "arr_time": arr_time,
-                "duration": "",
+                "duration": duration,
                 "price": price,
                 "buy_url": f"https://www.aviasales.uz/search/{f_iata}{ddmm}{t_iata}1",
             })
