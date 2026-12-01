@@ -2030,6 +2030,15 @@
                 </div>`;
             }
 
+            // Agar tanlangan kunda Uzbekistan Airways ro'yxatda bo'lmasa, saytida tekshirish tugmasini qo'shamiz
+            const hasHY = detailed.some(x => x.carrier === 'HY' || (x.airline || '').includes('Uzbekistan'));
+            if (!hasHY) {
+                html += `
+                <button onclick="openFlightLink('https://booking.uzairways.com/uz/')" style="width: 100%; border: 1.5px solid rgba(46, 166, 255, 0.35); border-radius: 14px; padding: 12px; margin-bottom: 10px; background: rgba(46, 166, 255, 0.08); color: var(--accent-blue); font-size: 14px; font-weight: 700; cursor: pointer;">
+                    ✈️ Uzbekistan Airways saytida ko'rish
+                </button>`;
+            }
+
             listEl.innerHTML = html;
         }
 
