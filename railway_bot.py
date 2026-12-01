@@ -26,6 +26,8 @@ DB_PATH = os.getenv("DB_PATH", "bot.db")
 PORT = int(os.getenv("PORT", 8080))
 PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
 TRAVELPAYOUTS_TOKEN = os.getenv("TRAVELPAYOUTS_TOKEN", "").strip() or None
+AIRLABS_API_KEY = os.getenv("AIRLABS_API_KEY", "").strip() or None
+_airlabs_routes_cache: dict = {}  # {(from_iata, to_iata): (timestamp, list)}
 
 def get_playwright_proxy():
     if not PROXY_URL:
@@ -2259,8 +2261,78 @@ async def fetch_travelpayouts_day(f_iata: str, t_iata: str, iso_date: str) -> li
         logging.warning(f"fetch_travelpayouts_day xato ({f_iata}->{t_iata} {iso_date}): {e}")
     return []
 
+WEEKDAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+def _parse_airlabs_routes_for_date(routes: list, iso_date: str) -> list:
+    """AirLabs /v9/routes haftalik jadvalidan berilgan sanaga mos Uzbekistan Airways (HY) reyslarini ajratish"""
+    try:
+        dow_key = WEEKDAY_KEYS[datetime.strptime(iso_date, "%Y-%m-%d").weekday()]
+    except Exception:
+        return []
+    out = []
+    for r in routes or []:
+        days = [str(d).lower() for d in (r.get("days") or [])]
+        if days and dow_key not in days:
+            continue
+        carrier = str(r.get("airline_iata") or "HY").upper()
+        fn = str(r.get("flight_iata") or f"{carrier}-{r.get('flight_number', '')}").strip()
+        dep_time = str(r.get("dep_time") or "")[:5]
+        arr_time = str(r.get("arr_time") or "")[:5]
+        dur_mins = int(r.get("duration") or 0)
+        dur_str = (
+            f"{dur_mins // 60}h {dur_mins % 60}m"
+            if dur_mins >= 60 and dur_mins % 60
+            else (f"{dur_mins // 60}h" if dur_mins >= 60 else (f"{dur_mins}m" if dur_mins > 0 else ""))
+        )
+        if dep_time:
+            out.append({
+                "airline": AIRLINE_NAMES.get(carrier, "Uzbekistan Airways"),
+                "carrier": carrier,
+                "flight_no": fn,
+                "dep_time": dep_time,
+                "arr_time": arr_time,
+                "duration": dur_str,
+                "price": 0,  # Jadval bo'yicha (narx saytda tekshiriladi)
+                "buy_url": "https://booking.uzairways.com/uz/",
+            })
+    return out
+
+async def fetch_airlabs_hy_day(f_iata: str, t_iata: str, iso_date: str) -> list:
+    """AirLabs API v9 (/routes) orqali Uzbekistan Airways (HY) haftalik jadvalini olish (24 soat kesh)"""
+    if not AIRLABS_API_KEY:
+        return []
+    cache_key = (f_iata, t_iata)
+    cached = _airlabs_routes_cache.get(cache_key)
+    if cached and (time.time() - cached[0]) < 86400:
+        return _parse_airlabs_routes_for_date(cached[1], iso_date)
+    try:
+        params = {
+            "api_key": AIRLABS_API_KEY,
+            "dep_iata": f_iata,
+            "arr_iata": t_iata,
+            "airline_iata": "HY",
+        }
+        session = await get_http_session()
+        async with session.get(
+            "https://airlabs.co/api/v9/routes",
+            params=params,
+            headers={"Accept": "application/json"},
+            timeout=aiohttp.ClientTimeout(total=12),
+        ) as r:
+            if r.status == 200:
+                raw = await r.json(content_type=None)
+                routes = raw.get("response") if isinstance(raw, dict) else []
+                if isinstance(routes, list):
+                    _airlabs_routes_cache[cache_key] = (time.time(), routes)
+                    return _parse_airlabs_routes_for_date(routes, iso_date)
+            else:
+                logging.warning(f"AirLabs HTTP {r.status}: {(await r.text())[:160]}")
+    except Exception as e:
+        logging.warning(f"fetch_airlabs_hy_day xato ({f_iata}->{t_iata}): {e}")
+    return []
+
 async def handle_flight_details_api(request):
-    """Tanlangan kun uchun batafsil reyslar (Silk Avia + Centrum Air + Travelpayouts/UzAirways)"""
+    """Tanlangan kun uchun batafsil reyslar (Silk Avia + Centrum Air + Travelpayouts + AirLabs HY jadvali)"""
     try:
         b = await request.json()
         f_iata = str(b.get("from", "")).upper().strip()
@@ -2274,15 +2346,16 @@ async def handle_flight_details_api(request):
         if cached and (time.time() - cached[0]) < FLIGHTS_CACHE_TTL:
             return web.json_response({"flights": cached[1]})
 
-        silk_list, centrum_list, tp_list = await asyncio.gather(
+        silk_list, centrum_list, tp_list, hy_sched_list = await asyncio.gather(
             fetch_silk_avia_day(f_iata, t_iata, dep),
             fetch_centrum_air_day(f_iata, t_iata, dep),
             fetch_travelpayouts_day(f_iata, t_iata, dep),
+            fetch_airlabs_hy_day(f_iata, t_iata, dep),
         )
 
         # Dublikatlarni (bir xil aviakompaniya + uchish vaqti) birlashtirib, eng arzon narxni olamiz
         merged = {}
-        for item in silk_list + centrum_list + tp_list:
+        for item in silk_list + centrum_list + tp_list + hy_sched_list:
             carrier = item.get("carrier") or (
                 "UH" if item.get("airline") == "Silk Avia"
                 else ("C6" if item.get("airline") == "Centrum Air" else item.get("airline", ""))

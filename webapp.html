@@ -2004,7 +2004,7 @@
             let html = detailed.map(item => {
                 const dur = item.duration ? ` <span style="font-size: 12px; font-weight: 600; color: var(--tg-hint);">(${item.duration})</span>` : '';
                 const timeStr = item.arr_time ? `${item.dep_time} → ${item.arr_time}` : (item.dep_time || '—');
-                const priceTxt = item.price > 0 ? `${item.price.toLocaleString('ru-RU')} ${i18n('avia_from_price')}` : '';
+                const priceTxt = item.price > 0 ? `${item.price.toLocaleString('ru-RU')} ${i18n('avia_from_price')}` : `Jadval bo'yicha (narx saytda)`;
                 return `
                 <div class="avia-flight-item">
                     <div>
