@@ -1453,14 +1453,7 @@
             <div class="avia-sheet-handle"></div>
             <div class="avia-sheet-route" id="avia-sheet-route"></div>
             <div class="avia-sheet-date" id="avia-sheet-date"></div>
-            <div class="avia-flight-item">
-                <div>
-                    <div style="font-size: 15px; font-weight: 800; color: var(--tg-text);" id="avia-sheet-type"></div>
-                    <div style="font-size: 13px; color: var(--tg-hint); margin: 2px 0;" id="avia-sheet-sub">O'zbekiston ichki reysi</div>
-                    <div style="font-size: 14px; font-weight: 700; color: var(--tg-text);" id="avia-sheet-price"></div>
-                </div>
-                <button class="avia-buy-btn" id="avia-sheet-buy" data-i18n="avia_buy">Sotib olish</button>
-            </div>
+            <div id="avia-sheet-list" style="max-height: 50vh; overflow-y: auto;"></div>
             <button class="avia-alert-btn" id="avia-sheet-alert" onclick="subscribeFlightAlert()">🔔 <span data-i18n="avia_alert_btn">Narx tushsa xabar berish</span></button>
         </div>
     </div>
@@ -1971,7 +1964,7 @@
             }).join('');
         }
 
-        function openAviaSheet(iso) {
+        async function openAviaSheet(iso) {
             if (!_aviaLastData) return;
             const fl = (_aviaLastData.flights || []).find(x => x.depart_date === iso);
             if (!fl) return;
@@ -1982,15 +1975,62 @@
 
             document.getElementById('avia-sheet-route').textContent = `${_aviaLastData.from_name} → ${_aviaLastData.to_name}`;
             document.getElementById('avia-sheet-date').textContent = `${d} ${UZ_MONTHS_SHORT[m - 1]}, ${UZ_WEEKDAYS[dow]}`;
-            document.getElementById('avia-sheet-type').textContent = fl.changes === 0 ? `✈️ ${i18n('avia_direct')}` : `🔄 ${fl.changes} ${i18n('avia_stops')}`;
-            document.getElementById('avia-sheet-price').textContent = `${fl.price.toLocaleString('ru-RU')} ${i18n('avia_from_price')}`;
-            document.getElementById('avia-sheet-buy').onclick = () => openFlightLink(fl.buy_url);
 
             const alertBtn = document.getElementById('avia-sheet-alert');
             alertBtn.disabled = false;
             alertBtn.innerHTML = `🔔 <span>${i18n('avia_alert_btn')}</span>`;
 
+            const listEl = document.getElementById('avia-sheet-list');
+            listEl.innerHTML = `<div class="loading" style="padding: 18px 0;"><div class="spinner"></div>${i18n('loading')}</div>`;
             document.getElementById('aviaSheet').style.display = 'flex';
+
+            let detailed = [];
+            try {
+                const r = await fetch('/api/flight_details', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        from: _aviaLastData.from_code,
+                        to: _aviaLastData.to_code,
+                        date: iso
+                    })
+                });
+                const resData = await r.json();
+                detailed = resData.flights || [];
+            } catch (e) {
+                detailed = [];
+            }
+
+            let html = detailed.map(item => {
+                const dur = item.duration ? ` <span style="font-size: 12px; font-weight: 600; color: var(--tg-hint);">(${item.duration})</span>` : '';
+                const priceTxt = item.price > 0 ? `${item.price.toLocaleString('ru-RU')} ${i18n('avia_from_price')}` : '';
+                return `
+                <div class="avia-flight-item">
+                    <div>
+                        <div style="font-size: 16px; font-weight: 800; color: var(--tg-text);">🛫 ${item.dep_time} → ${item.arr_time}${dur}</div>
+                        <div style="font-size: 13px; color: var(--tg-hint); margin: 3px 0;">${item.airline} • Reys <b>${item.flight_no}</b></div>
+                        <div style="font-size: 14px; font-weight: 700; color: var(--tg-text);">${priceTxt}</div>
+                    </div>
+                    <button class="avia-buy-btn" onclick="openFlightLink('${item.buy_url}')">${i18n('avia_buy')}</button>
+                </div>`;
+            }).join('');
+
+            // Agar boshqa aviakompaniyalar (Centrum Air / UzAirways) arzonroq yoki Silk Avia uchmaydigan kun bo'lsa
+            const minSilk = detailed.length ? Math.min(...detailed.map(x => x.price || Infinity)) : Infinity;
+            if (!detailed.length || fl.price < minSilk) {
+                const stopText = fl.changes === 0 ? i18n('avia_direct') : `${fl.changes} ${i18n('avia_stops')}`;
+                html += `
+                <div class="avia-flight-item">
+                    <div>
+                        <div style="font-size: 15px; font-weight: 800; color: var(--tg-text);">✈️ ${stopText}</div>
+                        <div style="font-size: 13px; color: var(--tg-hint); margin: 3px 0;">UzAirways / Centrum Air (Aviasales)</div>
+                        <div style="font-size: 14px; font-weight: 700; color: var(--tg-text);">${fl.price.toLocaleString('ru-RU')} ${i18n('avia_from_price')}</div>
+                    </div>
+                    <button class="avia-buy-btn" onclick="openFlightLink('${fl.buy_url}')">${i18n('avia_buy')}</button>
+                </div>`;
+            }
+
+            listEl.innerHTML = html;
         }
 
         function closeAviaSheet(e) {

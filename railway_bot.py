@@ -56,7 +56,8 @@ _api_rate_lock = asyncio.Lock()
 _last_api_req_ts = 0.0
 _rate_limit_until = 0.0
 _trains_cache: dict = {}  # {(from_code, to_code, date): (timestamp, data)}
-_flights_cache: dict = {} # {(from_iata, to_iata, date): (timestamp, data)}
+_flights_cache: dict = {} # {(from_iata, to_iata, month): (timestamp, data)}
+_flight_details_cache: dict = {} # {(from_iata, to_iata, date): (timestamp, list)}
 TRAINS_CACHE_TTL = 20     # 20 soniya kesh (bir xil yo'nalishga qayta so'rov yubormaslik uchun)
 FLIGHTS_CACHE_TTL = 300   # 5 daqiqa aviabilet keshi
 API_MIN_INTERVAL = 1.5    # So'rovlar orasida kamida 1.5 soniya kutish
@@ -1934,6 +1935,74 @@ async def handle_flights_api(request):
         logging.exception(f"handle_flights_api xato: {e}")
         return web.json_response({"flights": [], "error": "Aviabilet qidirishda xatolik yuz berdi."})
 
+async def fetch_silk_avia_day(f_iata: str, t_iata: str, iso_date: str) -> list:
+    """Silk Avia (pss.silk-avia.com) dan aniq kun reyslarini (uchish/qo'nish vaqti, reys raqami, narx) olish"""
+    cache_key = (f_iata, t_iata, iso_date)
+    cached = _flight_details_cache.get(cache_key)
+    if cached and (time.time() - cached[0]) < FLIGHTS_CACHE_TTL:
+        return cached[1]
+
+    flights = []
+    try:
+        y, m, d = iso_date.split("-")
+        dep_dot = f"{d}.{m}.{y}"
+        url = (
+            f"https://pss.silk-avia.com/ibe/availability"
+            f"?tripType=ONE_WAY&depPort={f_iata}&arrPort={t_iata}"
+            f"&departureDate={dep_dot}&adult=1&child=0&infant=0&lang=EN&currency=UZS"
+        )
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        session = await get_http_session()
+        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status == 200:
+                h = await r.text()
+                parts = h.split('<div class="js-journey"')[1:]
+                for p in parts:
+                    chunk = p[:12000]
+                    fn = re.search(r'class="flight-no"[^>]*>\s*([^<\s]+)', chunk)
+                    dur = re.search(r'class="flight-duration"[^>]*>\s*([^<]+)', chunk)
+                    times = re.findall(r'class="time"[^>]*>\s*(\d{2}:\d{2})', chunk)
+                    price_m = re.search(r'class="currency-best-offer"[^>]*>\s*([\d\s\xa0]+)\s*UZS', chunk)
+                    if not price_m:
+                        price_m = re.search(r'class="price-text-single-line[^"]*"[^>]*>\s*([\d\s\xa0]+)\s*UZS', chunk)
+                    if fn and len(times) >= 2:
+                        price = int(re.sub(r"\D", "", price_m.group(1))) if price_m else 0
+                        flights.append({
+                            "airline": "Silk Avia",
+                            "flight_no": fn.group(1).strip(),
+                            "dep_time": times[0],
+                            "arr_time": times[1],
+                            "duration": dur.group(1).strip() if dur else "",
+                            "price": price,
+                            "buy_url": url,
+                        })
+        flights.sort(key=lambda x: x["dep_time"])
+    except Exception as e:
+        logging.warning(f"fetch_silk_avia_day xato ({f_iata}->{t_iata} {iso_date}): {e}")
+
+    if len(_flight_details_cache) > 200:
+        _flight_details_cache.clear()
+    _flight_details_cache[cache_key] = (time.time(), flights)
+    return flights
+
+async def handle_flight_details_api(request):
+    """Tanlangan kun uchun batafsil reyslar (aviakompaniya, uchish/qo'nish vaqti, reys raqami)"""
+    try:
+        b = await request.json()
+        f_iata = str(b.get("from", "")).upper().strip()
+        t_iata = str(b.get("to", "")).upper().strip()
+        dep = str(b.get("date", "")).strip()
+        if f_iata not in DOMESTIC_AIRPORTS or t_iata not in DOMESTIC_AIRPORTS or not dep:
+            return web.json_response({"flights": []})
+        flights = await fetch_silk_avia_day(f_iata, t_iata, dep)
+        return web.json_response({"flights": flights})
+    except Exception as e:
+        logging.exception(f"handle_flight_details_api xato: {e}")
+        return web.json_response({"flights": []})
+
 async def handle_flight_alert_api(request):
     """Aviabilet narxi tushganda xabar berish kuzatuvini saqlash"""
     try:
@@ -1966,6 +2035,7 @@ async def start_webserver():
     app.router.add_get("/", handle_webapp)
     app.router.add_post("/api/trains", handle_trains_api)
     app.router.add_post("/api/flights", handle_flights_api)
+    app.router.add_post("/api/flight_details", handle_flight_details_api)
     app.router.add_post("/api/flight_alerts", handle_flight_alert_api)
     app.router.add_get("/api/subs", handle_get_subs)
     app.router.add_post("/api/subs", handle_add_sub)
