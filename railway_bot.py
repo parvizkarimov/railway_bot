@@ -465,6 +465,16 @@ async def init_db():
             message TEXT,
             timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
         )""")
+        await conn.execute("""CREATE TABLE IF NOT EXISTS flight_alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            from_iata TEXT,
+            to_iata TEXT,
+            depart_date TEXT,
+            target_price INTEGER,
+            is_active INTEGER DEFAULT 1,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )""")
         # Eski bazalarni yangilash (agar train_num bo'lmasa)
         try: await conn.execute("ALTER TABLE subscriptions ADD COLUMN train_num TEXT");
         except: pass
@@ -1844,37 +1854,32 @@ async def handle_autobook_api(request):
 
 
 async def handle_flights_api(request):
-    """O'zbekiston ichki aviareyslari narxlarini qidirish"""
+    """O'zbekiston ichki aviareyslari 2 oylik kalendar narxlari"""
     try:
         body = await request.json()
         f_iata = str(body.get("from", "")).upper().strip()
         t_iata = str(body.get("to", "")).upper().strip()
-        t_date = str(body.get("date", "")).strip()
 
         if f_iata not in DOMESTIC_AIRPORTS or t_iata not in DOMESTIC_AIRPORTS:
             return web.json_response({"flights": [], "error": "Faqat O'zbekiston ichki aeroportlari qo'llab-quvvatlanadi."})
         if f_iata == t_iata:
             return web.json_response({"flights": [], "error": "Qayerdan va Qayerga bir xil bo'lishi mumkin emas."})
 
-        cache_key = (f_iata, t_iata, t_date)
+        today = datetime.now().date()
+        m1_dt = today.replace(day=1)
+        m2_dt = (m1_dt + timedelta(days=32)).replace(day=1)
+        m1_str = m1_dt.strftime("%Y-%m-01")
+        m2_str = m2_dt.strftime("%Y-%m-01")
+
+        cache_key = (f_iata, t_iata, m1_str)
         cached = _flights_cache.get(cache_key)
         if cached and (time.time() - cached[0]) < FLIGHTS_CACHE_TTL:
             return web.json_response(cached[1])
 
-        today = datetime.now().date()
-        try:
-            sel_dt = datetime.strptime(t_date, "%Y-%m-%d").date()
-        except Exception:
-            sel_dt = today + timedelta(days=1)
-            t_date = sel_dt.strftime("%Y-%m-%d")
-
-        d_min = max(today, sel_dt - timedelta(days=2)).strftime("%Y-%m-%d")
-        d_max = (sel_dt + timedelta(days=7)).strftime("%Y-%m-%d")
-
         url = (
             f"https://explore-api.aviasales.ru/api/v1/price_matrix.json"
             f"?origin={f_iata}&destination={t_iata}"
-            f"&depart_date_min={d_min}&depart_date_max={d_max}"
+            f"&depart_months[]={m1_str}&depart_months[]={m2_str}"
             f"&currency=uzs&one_way=true&market=uz"
         )
         headers = {
@@ -1889,31 +1894,33 @@ async def handle_flights_api(request):
                 return web.json_response({"flights": [], "error": f"Aviabilet serveri javob bermadi (HTTP {r.status})"})
             raw = await r.json(content_type=None)
 
+        today_str = today.strftime("%Y-%m-%d")
         items = []
         if isinstance(raw, list):
             for it in raw:
                 dep = it.get("depart_date")
                 price = int(it.get("value") or 0)
-                if not dep or price <= 0:
+                if not dep or price <= 0 or dep < today_str:
                     continue
                 ddmm = f"{dep[8:10]}{dep[5:7]}"
                 items.append({
                     "depart_date": dep,
                     "price": price,
                     "changes": int(it.get("number_of_changes") or 0),
-                    "is_selected": dep == t_date,
                     "buy_url": f"https://www.aviasales.uz/search/{f_iata}{ddmm}{t_iata}1",
                 })
 
         items.sort(key=lambda x: x["depart_date"])
         if items:
             min_price = min(x["price"] for x in items)
+            cheap_threshold = min_price * 1.15
             for x in items:
-                x["is_cheapest"] = (x["price"] == min_price)
+                x["is_cheap"] = (x["price"] <= cheap_threshold)
 
         resp_data = {
             "flights": items,
-            "selected_date": t_date,
+            "months": [m1_dt.strftime("%Y-%m"), m2_dt.strftime("%Y-%m")],
+            "today": today_str,
             "from_code": f_iata,
             "to_code": t_iata,
             "from_name": DOMESTIC_AIRPORTS[f_iata],
@@ -1927,11 +1934,39 @@ async def handle_flights_api(request):
         logging.exception(f"handle_flights_api xato: {e}")
         return web.json_response({"flights": [], "error": "Aviabilet qidirishda xatolik yuz berdi."})
 
+async def handle_flight_alert_api(request):
+    """Aviabilet narxi tushganda xabar berish kuzatuvini saqlash"""
+    try:
+        b = await request.json()
+        uid = int(b.get("user_id") or 0)
+        f_iata = str(b.get("from", "")).upper().strip()
+        t_iata = str(b.get("to", "")).upper().strip()
+        dep = str(b.get("date", "")).strip()
+        price = int(b.get("price") or 0)
+        if not uid or f_iata not in DOMESTIC_AIRPORTS or t_iata not in DOMESTIC_AIRPORTS or not dep:
+            return web.json_response({"ok": False, "error": "Ma'lumotlar to'liq emas"})
+        existing = await db(
+            "SELECT id FROM flight_alerts WHERE user_id=? AND from_iata=? AND to_iata=? AND depart_date=? AND is_active=1",
+            (uid, f_iata, t_iata, dep),
+            fetch=True,
+        )
+        if existing:
+            return web.json_response({"ok": True, "already": True})
+        await db(
+            "INSERT INTO flight_alerts (user_id, from_iata, to_iata, depart_date, target_price) VALUES (?,?,?,?,?)",
+            (uid, f_iata, t_iata, dep, price),
+        )
+        return web.json_response({"ok": True})
+    except Exception as e:
+        logging.exception(f"handle_flight_alert_api xato: {e}")
+        return web.json_response({"ok": False, "error": str(e)})
+
 async def start_webserver():
     app = web.Application()
     app.router.add_get("/", handle_webapp)
     app.router.add_post("/api/trains", handle_trains_api)
     app.router.add_post("/api/flights", handle_flights_api)
+    app.router.add_post("/api/flight_alerts", handle_flight_alert_api)
     app.router.add_get("/api/subs", handle_get_subs)
     app.router.add_post("/api/subs", handle_add_sub)
     app.router.add_post("/api/subs/delete", handle_del_sub)
