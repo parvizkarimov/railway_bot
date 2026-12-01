@@ -1031,6 +1031,47 @@
                 <div id="results"></div>
             </div>
 
+            <!-- Avia (Domestic Flights) Section -->
+            <div id="avia-section" class="section">
+                <div class="glass-card">
+                    <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px;">
+                        <div style="font-size: 16px; font-weight: 800; color: var(--tg-text);">✈️ <span data-i18n="avia_title">Ichki Aviareyslar</span></div>
+                        <span style="font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 20px; background: rgba(46, 166, 255, 0.14); color: var(--accent-blue);">🇺🇿 UZB</span>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label" data-i18n="from">Qayerdan</label>
+                        <div class="input-wrapper">
+                            <span class="input-icon">🛫</span>
+                            <select id="avia-from" class="form-select"></select>
+                        </div>
+                    </div>
+
+                    <div class="swap-row">
+                        <button class="swap-btn" onclick="swapAvia()">⇅</button>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label" data-i18n="to">Qayerga</label>
+                        <div class="input-wrapper">
+                            <span class="input-icon">🛬</span>
+                            <select id="avia-to" class="form-select"></select>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label" data-i18n="departure_date">Ketish sanasi</label>
+                        <div class="input-wrapper">
+                            <span class="input-icon">📅</span>
+                            <input type="date" id="avia-date" class="form-input">
+                        </div>
+                    </div>
+
+                    <button class="btn-main" onclick="searchFlights()" data-i18n="avia_search_btn">✈️ Aviabilet qidirish</button>
+                </div>
+                <div id="avia-results"></div>
+            </div>
+
             <!-- Subscriptions Section -->
             <div id="subs-section" class="section">
                 <div id="wlist"></div>
@@ -1192,6 +1233,10 @@
             <span class="nav-icon">🏠</span>
             <span class="nav-label" data-i18n="nav_search">Qidiruv</span>
         </div>
+        <div class="nav-item" onclick="navTo('avia-section', this)">
+            <span class="nav-icon">✈️</span>
+            <span class="nav-label" data-i18n="nav_avia">Avia</span>
+        </div>
         <div class="nav-item" onclick="navTo('subs-section', this)" style="position: relative;">
             <span class="nav-icon">🔔</span>
             <span class="nav-label" data-i18n="nav_kuzatuv">Kuzatuv</span>
@@ -1283,11 +1328,14 @@
         const tg = window.Telegram.WebApp;
         let isPremium = false; // Global o'zgaruvchini e'lon qilamiz
         const STATIONS = { "Toshkent": "2900000", "Samarqand": "2900700", "Buxoro": "2900800", "Navoiy": "2900930", "Namangan": "2900940", "Andijon": "2900680", "Qoqon": "2900880", "Qarshi": "2900750", "Termiz": "2900255", "Xiva": "2900172", "Urgench": "2900790", "Jizzax": "2900720", "Nukus": "2900970" };
+        const AIRPORTS = { "Toshkent (TAS)": "TAS", "Samarqand (SKD)": "SKD", "Buxoro (BHK)": "BHK", "Urganch (UGC)": "UGC", "Nukus (NCU)": "NCU", "Farg'ona (FEG)": "FEG", "Namangan (NMA)": "NMA", "Andijon (AZN)": "AZN", "Termiz (TMJ)": "TMJ", "Qarshi (KSQ)": "KSQ", "Navoiy (NVI)": "NVI" };
         const translations = {
             uz: {
                 app_title: "Railway Bot", app_subtitle: "Tezkor chipta kuzatuv tizimi",
                 from: "QAYERDAN", to: "QAYERGA", departure_date: "KETISH SANASI",
-                search_btn: "🔍 Qidirish", nav_search: "Qidiruv", nav_kuzatuv: "Kuzatuv", nav_stars: "Premium",
+                search_btn: "🔍 Qidirish", nav_search: "Qidiruv", nav_avia: "Avia", nav_kuzatuv: "Kuzatuv", nav_stars: "Premium",
+                avia_title: "Ichki Aviareyslar", avia_search_btn: "✈️ Aviabilet qidirish", avia_no_flights: "Ushbu yo'nalishda reys topilmadi.",
+                avia_direct: "To'g'ridan-to'g'ri", avia_stops: "ta qo'nish", avia_cheapest: "Eng arzon 🔥", avia_buy: "🎫 Sotib olish", avia_selected: "Tanlangan sana",
                 no_trains: "Poyezd topilmadi.", no_tickets: "Chiptalar qolmagan",
                 lower: "Pastki", upper: "Tepadagi", sitting: "O'tirish", price_suffix: "so'm", pref_seat: "Joy turi",
                 start_monitor: "Kuzatuvni yoqish", monitoring_title: "Faol kuzatuvlar",
@@ -1307,7 +1355,9 @@
             uz_cyrl: {
                 app_title: "Railway Bot", app_subtitle: "Тезкор чипта кузатув тизими",
                 from: "ҚАЕРДАН", to: "ҚАЕРГА", departure_date: "КЕТИШ САНАСИ",
-                search_btn: "🔍 Қидириш", nav_search: "Қидирув", nav_kuzatuv: "Кузатув", nav_stars: "Premium",
+                search_btn: "🔍 Қидириш", nav_search: "Қидирув", nav_avia: "Авиа", nav_kuzatuv: "Кузатув", nav_stars: "Premium",
+                avia_title: "Ички Авиарейслар", avia_search_btn: "✈️ Авиабилет қидириш", avia_no_flights: "Ушбу йўналишда рейс топилмади.",
+                avia_direct: "Тўғридан-тўғри", avia_stops: "та қўниш", avia_cheapest: "Энг арзон 🔥", avia_buy: "🎫 Сотиб олиш", avia_selected: "Танланган сана",
                 no_trains: "Поезд топилмади.", no_tickets: "Чипталар қолмаган",
                 lower: "Пастки", upper: "Тепадаги", sitting: "Ўтириш", price_suffix: "сўм", pref_seat: "Жой тури",
                 start_monitor: "Кузатувни ёқиш", monitoring_title: "Фаол кузатувлар",
@@ -1323,7 +1373,9 @@
             ru: {
                 app_title: "Railway Bot", app_subtitle: "Система мониторинга билетов",
                 from: "ОТКУДА", to: "КУДА", departure_date: "ДАТА ОТПРАВЛЕНИЯ",
-                search_btn: "🔍 Поиск", nav_search: "Поиск", nav_kuzatuv: "Слежение", nav_stars: "Premium",
+                search_btn: "🔍 Поиск", nav_search: "Поиск", nav_avia: "Авиа", nav_kuzatuv: "Слежение", nav_stars: "Premium",
+                avia_title: "Внутренние авиарейсы", avia_search_btn: "✈️ Найти авиабилеты", avia_no_flights: "Рейсы по этому направлению не найдены.",
+                avia_direct: "Прямой рейс", avia_stops: "пересадка", avia_cheapest: "Самый дешёвый 🔥", avia_buy: "🎫 Купить билет", avia_selected: "Выбранная дата",
                 no_trains: "Поезда не найдены.", no_tickets: "Билетов нет",
                 lower: "Нижнее", upper: "Верхнее", sitting: "Сидячее", price_suffix: "сум", pref_seat: "Тип места",
                 start_monitor: "Включить слежение", monitoring_title: "Активные слежения",
@@ -1339,7 +1391,9 @@
             en: {
                 app_title: "Railway Bot", app_subtitle: "Fast ticket monitoring system",
                 from: "FROM", to: "TO", departure_date: "DEPARTURE DATE",
-                search_btn: "🔍 Search", nav_search: "Search", nav_kuzatuv: "Monitor", nav_stars: "Premium",
+                search_btn: "🔍 Search", nav_search: "Search", nav_avia: "Flights", nav_kuzatuv: "Monitor", nav_stars: "Premium",
+                avia_title: "Domestic Flights", avia_search_btn: "✈️ Search Flights", avia_no_flights: "No flights found for this route.",
+                avia_direct: "Direct flight", avia_stops: "stop(s)", avia_cheapest: "Cheapest 🔥", avia_buy: "🎫 Book Ticket", avia_selected: "Selected date",
                 no_trains: "No trains found.", no_tickets: "No tickets left",
                 lower: "Lower", upper: "Upper", sitting: "Sitting", price_suffix: "uzs", pref_seat: "Seat Type",
                 start_monitor: "Start Monitoring", monitoring_title: "Active Monitoring",
@@ -1355,7 +1409,9 @@
             kaa: {
                 app_title: "Railway Bot", app_subtitle: "Tezkor bilet baqlaw sisteması",
                 from: "QAYERDEN", to: "QAYERGE", departure_date: "KETIW SÁNESI",
-                search_btn: "🔍 Izlew", nav_search: "Izlew", nav_kuzatuv: "Baqlaw", nav_stars: "Premium", nav_support: "Járdem",
+                search_btn: "🔍 Izlew", nav_search: "Izlew", nav_avia: "Avia", nav_kuzatuv: "Baqlaw", nav_stars: "Premium", nav_support: "Járdem",
+                avia_title: "Ishki Aviareysler", avia_search_btn: "✈️ Aviabilet izlew", avia_no_flights: "Bul baǵdarda reys tabılmadı.",
+                avia_direct: "Tuwrıdan-tuwrı", avia_stops: "qonıw", avia_cheapest: "Eń arzan 🔥", avia_buy: "🎫 Satıp alıw", avia_selected: "Saylanǵan sáne",
                 no_trains: "Poyezd tabılmadı.", no_tickets: "Biletler qalmaǵan",
                 lower: "Tómengi", upper: "Joqarǵı", sitting: "Otırıw", price_suffix: "som", pref_seat: "Orın túri",
                 start_monitor: "Baqlawdı qosıw", monitoring_title: "Aktiv baqlawlar",
@@ -1484,6 +1540,22 @@
                     dateInput.value = today;
                     dateInput.min = today;
                 }
+                const af = document.getElementById('avia-from'), at = document.getElementById('avia-to');
+                if (af && at) {
+                    af.innerHTML = ""; at.innerHTML = "";
+                    for (const n in AIRPORTS) {
+                        af.add(new Option(n, AIRPORTS[n], AIRPORTS[n] === 'TAS', AIRPORTS[n] === 'TAS'));
+                        at.add(new Option(n, AIRPORTS[n], AIRPORTS[n] === 'UGC', AIRPORTS[n] === 'UGC'));
+                    }
+                }
+                const aviaDate = document.getElementById('avia-date');
+                if (aviaDate) {
+                    const now = new Date();
+                    const tom = new Date(now.getTime() + 86400000);
+                    const fmt = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                    aviaDate.min = fmt(now);
+                    aviaDate.value = fmt(tom);
+                }
             } catch (e) { console.error("Init Error:", e); }
 
             // 2. Telegram WebApp sozlamalari
@@ -1595,6 +1667,86 @@
             [f.value, t.value] = [t.value, f.value];
         }
 
+        function swapAvia() {
+            const f = document.getElementById('avia-from'), t = document.getElementById('avia-to');
+            [f.value, t.value] = [t.value, f.value];
+        }
+
+        function openFlightLink(url) {
+            if (tg && typeof tg.openLink === 'function') {
+                tg.openLink(url);
+            } else {
+                window.open(url, '_blank');
+            }
+        }
+
+        async function searchFlights() {
+            const f = document.getElementById('avia-from').value;
+            const t = document.getElementById('avia-to').value;
+            const dt = document.getElementById('avia-date').value;
+            if (f === t) {
+                tg.showAlert("Qayerdan va Qayerga bir xil bo'lishi mumkin emas!");
+                return;
+            }
+            const res = document.getElementById('avia-results');
+            res.innerHTML = `<div class="loading"><div class="spinner"></div>${i18n('loading')}</div>`;
+
+            try {
+                const r = await fetch('/api/flights', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ from: f, to: t, date: dt })
+                });
+                const d = await r.json();
+                if (d.error) {
+                    res.innerHTML = `<div class="loading">⚠️ ${d.error}</div>`;
+                    return;
+                }
+                renderFlights(d);
+            } catch (e) {
+                res.innerHTML = `<div class="loading">${i18n('avia_no_flights')}</div>`;
+            }
+        }
+
+        function renderFlights(data) {
+            const res = document.getElementById('avia-results');
+            const flights = data.flights || [];
+            if (!flights.length) {
+                res.innerHTML = `<div class="loading">${i18n('avia_no_flights')}</div>`;
+                return;
+            }
+
+            const fmtDate = iso => {
+                const p = iso.split('-');
+                return p.length === 3 ? `${p[2]}.${p[1]}.${p[0]}` : iso;
+            };
+
+            res.innerHTML = flights.map(fl => {
+                const badges = [];
+                if (fl.is_selected) badges.push(`<span style="background: rgba(46,166,255,0.16); color: var(--accent-blue); padding: 3px 8px; border-radius: 8px; font-size: 11px; font-weight: 700;">${i18n('avia_selected')}</span>`);
+                if (fl.is_cheapest) badges.push(`<span style="background: rgba(52,199,89,0.16); color: #34C759; padding: 3px 8px; border-radius: 8px; font-size: 11px; font-weight: 700;">${i18n('avia_cheapest')}</span>`);
+                const stopText = fl.changes === 0 ? `✈️ ${i18n('avia_direct')}` : `🔄 ${fl.changes} ${i18n('avia_stops')}`;
+
+                return `
+                <div class="train-card" style="${fl.is_selected ? 'border: 1.5px solid var(--accent-blue);' : ''}">
+                    <div class="train-header" style="margin-bottom: 10px;">
+                        <div>
+                            <div class="train-brand">${data.from_name} (${data.from_code}) ➔ ${data.to_name} (${data.to_code})</div>
+                            <div class="train-num">📅 ${fmtDate(fl.depart_date)} • ${stopText}</div>
+                        </div>
+                        <div style="text-align: right;">
+                            <div style="font-size: 17px; font-weight: 800; color: var(--accent-blue);">${fl.price.toLocaleString()}</div>
+                            <div style="font-size: 11px; opacity: 0.65;">${i18n('price_suffix')}</div>
+                        </div>
+                    </div>
+                    ${badges.length ? `<div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px;">${badges.join('')}</div>` : ''}
+                    <div style="display: flex; gap: 8px;">
+                        <button class="btn-track" style="flex: 1;" onclick="openFlightLink('${fl.buy_url}')">${i18n('avia_buy')}</button>
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
         async function search() {
             const f = document.getElementById('from').value, t = document.getElementById('to').value;
             if (f === t) { tg.showAlert(i18n('from') === i18n('to') ? "Same stations" : "Qayerdan va Qayerga bir xil bo'lishi mumkin emas!"); return; }
@@ -1686,7 +1838,7 @@
         }
 
         function setChip(el, sec) {
-            if (!isPremium && sec < 60) { navTo('stars-section', document.querySelectorAll('.nav-item')[2]); return; }
+            if (!isPremium && sec < 60) { navTo('stars-section', document.querySelector('[onclick*="stars-section"]')); return; }
             el.parentElement.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
             el.classList.add('active');
         }
@@ -1864,7 +2016,7 @@
         async function cycleInterval(id, curr) {
             const opts = [60, 15, 30];
             const next = opts[(opts.indexOf(curr) + 1) % opts.length];
-            if (next < 60 && !isPremium) { navTo('stars-section', document.querySelectorAll('.nav-item')[2]); return; }
+            if (next < 60 && !isPremium) { navTo('stars-section', document.querySelector('[onclick*="stars-section"]')); return; }
             await fetch('/api/subs/update', { method: 'POST', body: JSON.stringify({ id, interval: next }) });
             loadSubs();
         }

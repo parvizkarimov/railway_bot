@@ -56,9 +56,26 @@ _api_rate_lock = asyncio.Lock()
 _last_api_req_ts = 0.0
 _rate_limit_until = 0.0
 _trains_cache: dict = {}  # {(from_code, to_code, date): (timestamp, data)}
+_flights_cache: dict = {} # {(from_iata, to_iata, date): (timestamp, data)}
 TRAINS_CACHE_TTL = 20     # 20 soniya kesh (bir xil yo'nalishga qayta so'rov yubormaslik uchun)
+FLIGHTS_CACHE_TTL = 300   # 5 daqiqa aviabilet keshi
 API_MIN_INTERVAL = 1.5    # So'rovlar orasida kamida 1.5 soniya kutish
 COOKIE_TTL = 1500         # 25 daqiqa
+
+# O'zbekiston ichki aeroportlari (IATA kodlari)
+DOMESTIC_AIRPORTS = {
+    "TAS": "Toshkent",
+    "SKD": "Samarqand",
+    "BHK": "Buxoro",
+    "UGC": "Urganch",
+    "NCU": "Nukus",
+    "FEG": "Farg'ona",
+    "NMA": "Namangan",
+    "AZN": "Andijon",
+    "TMJ": "Termiz",
+    "KSQ": "Qarshi",
+    "NVI": "Navoiy",
+}
 
 # To'lov jarayonidagi session'lar (xotirada, bazaga saqlanmaydi)
 # { user_id: { 'page': playwright_page, 'browser': browser, 'sub_id': int } }
@@ -1826,10 +1843,95 @@ async def handle_autobook_api(request):
         return web.json_response({"ok": False, "error": str(e)})
 
 
+async def handle_flights_api(request):
+    """O'zbekiston ichki aviareyslari narxlarini qidirish"""
+    try:
+        body = await request.json()
+        f_iata = str(body.get("from", "")).upper().strip()
+        t_iata = str(body.get("to", "")).upper().strip()
+        t_date = str(body.get("date", "")).strip()
+
+        if f_iata not in DOMESTIC_AIRPORTS or t_iata not in DOMESTIC_AIRPORTS:
+            return web.json_response({"flights": [], "error": "Faqat O'zbekiston ichki aeroportlari qo'llab-quvvatlanadi."})
+        if f_iata == t_iata:
+            return web.json_response({"flights": [], "error": "Qayerdan va Qayerga bir xil bo'lishi mumkin emas."})
+
+        cache_key = (f_iata, t_iata, t_date)
+        cached = _flights_cache.get(cache_key)
+        if cached and (time.time() - cached[0]) < FLIGHTS_CACHE_TTL:
+            return web.json_response(cached[1])
+
+        today = datetime.now().date()
+        try:
+            sel_dt = datetime.strptime(t_date, "%Y-%m-%d").date()
+        except Exception:
+            sel_dt = today + timedelta(days=1)
+            t_date = sel_dt.strftime("%Y-%m-%d")
+
+        d_min = max(today, sel_dt - timedelta(days=2)).strftime("%Y-%m-%d")
+        d_max = (sel_dt + timedelta(days=7)).strftime("%Y-%m-%d")
+
+        url = (
+            f"https://explore-api.aviasales.ru/api/v1/price_matrix.json"
+            f"?origin={f_iata}&destination={t_iata}"
+            f"&depart_date_min={d_min}&depart_date_max={d_max}"
+            f"&currency=uzs&one_way=true&market=uz"
+        )
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json",
+        }
+
+        session = await get_http_session()
+        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status != 200:
+                logging.warning(f"Flights API HTTP {r.status}")
+                return web.json_response({"flights": [], "error": f"Aviabilet serveri javob bermadi (HTTP {r.status})"})
+            raw = await r.json(content_type=None)
+
+        items = []
+        if isinstance(raw, list):
+            for it in raw:
+                dep = it.get("depart_date")
+                price = int(it.get("value") or 0)
+                if not dep or price <= 0:
+                    continue
+                ddmm = f"{dep[8:10]}{dep[5:7]}"
+                items.append({
+                    "depart_date": dep,
+                    "price": price,
+                    "changes": int(it.get("number_of_changes") or 0),
+                    "is_selected": dep == t_date,
+                    "buy_url": f"https://www.aviasales.uz/search/{f_iata}{ddmm}{t_iata}1",
+                })
+
+        items.sort(key=lambda x: x["depart_date"])
+        if items:
+            min_price = min(x["price"] for x in items)
+            for x in items:
+                x["is_cheapest"] = (x["price"] == min_price)
+
+        resp_data = {
+            "flights": items,
+            "selected_date": t_date,
+            "from_code": f_iata,
+            "to_code": t_iata,
+            "from_name": DOMESTIC_AIRPORTS[f_iata],
+            "to_name": DOMESTIC_AIRPORTS[t_iata],
+        }
+        if len(_flights_cache) > 200:
+            _flights_cache.clear()
+        _flights_cache[cache_key] = (time.time(), resp_data)
+        return web.json_response(resp_data)
+    except Exception as e:
+        logging.exception(f"handle_flights_api xato: {e}")
+        return web.json_response({"flights": [], "error": "Aviabilet qidirishda xatolik yuz berdi."})
+
 async def start_webserver():
     app = web.Application()
     app.router.add_get("/", handle_webapp)
     app.router.add_post("/api/trains", handle_trains_api)
+    app.router.add_post("/api/flights", handle_flights_api)
     app.router.add_get("/api/subs", handle_get_subs)
     app.router.add_post("/api/subs", handle_add_sub)
     app.router.add_post("/api/subs/delete", handle_del_sub)
