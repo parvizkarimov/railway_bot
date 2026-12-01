@@ -105,6 +105,37 @@ async def cookie_refresher():
         # Agar muvaffaqiyatli bo'lsa 20 daqiqa, xato bo'lsa 2 daqiqadan keyin qayta urinish
         await asyncio.sleep(1200 if ok else 120)
 
+async def _refresh_cookie_http() -> bool:
+    """Playwright tarmoq xatosida (ERR_ADDRESS_UNREACHABLE/timeout) aiohttp orqali fallback"""
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    headers = {
+        "User-Agent": ua,
+        "Accept-Language": "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7",
+        "Accept": "application/json, text/plain, */*",
+    }
+    try:
+        session = await get_http_session()
+        async with session.get(
+            "https://eticket.uzrailpass.uz/api/v1/csrf-token",
+            headers=headers,
+            proxy=PROXY_URL,
+            timeout=aiohttp.ClientTimeout(total=20),
+        ) as r:
+            if r.status == 200:
+                cookie_str = "; ".join([f"{k}={v.value}" for k, v in r.cookies.items()])
+                xsrf = unquote(r.cookies.get("XSRF-TOKEN").value) if "XSRF-TOKEN" in r.cookies else ""
+                if cookie_str and xsrf:
+                    _cookie_cache["cookie"] = cookie_str
+                    _cookie_cache["xsrf"] = xsrf
+                    _cookie_cache["ua"] = ua
+                    _cookie_cache["updated"] = datetime.now()
+                    logging.info("Cookie aiohttp fallback orqali muvaffaqiyatli yangilandi")
+                    return True
+            logging.warning(f"aiohttp fallback status: HTTP {r.status}")
+    except Exception as e:
+        logging.error(f"aiohttp fallback xato: {e}")
+    return False
+
 async def refresh_cookie():
     """Playwright orqali yangi cookie olish (Optimallashtirilgan)"""
     async with _cookie_lock:
@@ -183,6 +214,8 @@ async def refresh_cookie():
                         logging.error(f"Urinish {attempt} goto xato: {e}")
                         await browser.close()
                         if attempt == 3:
+                            if await _refresh_cookie_http():
+                                return True
                             await send_error_to_admin(f"eticket.uzrailpass.uz ga ulanishda xato (timeout/tarmoq): {e}")
                         else:
                             await asyncio.sleep(attempt * 3)
