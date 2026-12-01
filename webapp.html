@@ -2016,14 +2016,15 @@
                 </div>`;
             }).join('');
 
-            // Agar Uzbekistan Airways yoki boshqa taklif arzonroq bo'lsa alohida ko'rsatamiz
+            // Agar Aviasales'da boshqa/arzonroq taklif bo'lsa alohida ko'rsatamiz
+            const hasHY = detailed.some(x => x.carrier === 'HY' || (x.airline || '').includes('Uzbekistan'));
             const minDetailed = detailed.length ? Math.min(...detailed.map(x => x.price || Infinity)) : Infinity;
-            if (!detailed.length || fl.price < minDetailed) {
+            if (!detailed.length || (!hasHY && fl.price < minDetailed)) {
                 const stopText = fl.changes === 0 ? i18n('avia_direct') : `${fl.changes} ${i18n('avia_stops')}`;
                 html += `
                 <div class="avia-flight-item">
                     <div>
-                        <div style="font-size: 15px; font-weight: 800; color: var(--tg-text);">✈️ Uzbekistan Airways</div>
+                        <div style="font-size: 15px; font-weight: 800; color: var(--tg-text);">✈️ ${hasHY ? 'Aviasales' : 'Uzbekistan Airways'}</div>
                         <div style="font-size: 13px; color: var(--tg-hint); margin: 3px 0;">${stopText} • Aviasales orqali vaqtini ko'rish</div>
                         <div style="font-size: 14px; font-weight: 700; color: var(--tg-text);">${fl.price.toLocaleString('ru-RU')} ${i18n('avia_from_price')}</div>
                     </div>

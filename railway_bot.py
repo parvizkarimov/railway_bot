@@ -25,6 +25,14 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 PORT = int(os.getenv("PORT", 8080))
 PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
+AMADEUS_CLIENT_ID = os.getenv("AMADEUS_CLIENT_ID", "").strip() or None
+AMADEUS_CLIENT_SECRET = os.getenv("AMADEUS_CLIENT_SECRET", "").strip() or None
+AMADEUS_BASE_URL = (
+    "https://api.amadeus.com"
+    if os.getenv("AMADEUS_ENV", "test").strip().lower() == "prod"
+    else "https://test.api.amadeus.com"
+)
+_amadeus_token_cache = {"token": "", "expires_at": 0.0}
 
 def get_playwright_proxy():
     if not PROXY_URL:
@@ -2128,8 +2136,152 @@ async def fetch_centrum_air_day(f_iata: str, t_iata: str, iso_date: str) -> list
         logging.warning(f"fetch_centrum_air_day xato ({f_iata}->{t_iata} {iso_date}): {e}")
     return flights
 
+AIRLINE_NAMES = {
+    "HY": "Uzbekistan Airways",
+    "UH": "Silk Avia",
+    "C6": "Centrum Air",
+    "HH": "Qanot Sharq",
+    "7Q": "Fly Khiva",
+}
+
+def _parse_iso_duration(dur_str: str) -> str:
+    """ISO 8601 duration (PT1H15M, PT55M) -> '1h 15m' / '55m'"""
+    if not dur_str:
+        return ""
+    h_m = re.search(r"(\d+)H", dur_str)
+    m_m = re.search(r"(\d+)M", dur_str)
+    h = int(h_m.group(1)) if h_m else 0
+    m = int(m_m.group(1)) if m_m else 0
+    if h and m:
+        return f"{h}h {m}m"
+    if h:
+        return f"{h}h"
+    if m:
+        return f"{m}m"
+    return ""
+
+async def get_amadeus_token() -> str | None:
+    if not AMADEUS_CLIENT_ID or not AMADEUS_CLIENT_SECRET:
+        return None
+    if _amadeus_token_cache["token"] and time.time() < _amadeus_token_cache["expires_at"]:
+        return _amadeus_token_cache["token"]
+    try:
+        session = await get_http_session()
+        async with session.post(
+            f"{AMADEUS_BASE_URL}/v1/security/oauth2/token",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": AMADEUS_CLIENT_ID,
+                "client_secret": AMADEUS_CLIENT_SECRET,
+            },
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=aiohttp.ClientTimeout(total=12),
+        ) as r:
+            if r.status == 200:
+                d = await r.json(content_type=None)
+                tok = d.get("access_token", "")
+                exp = int(d.get("expires_in") or 1700)
+                if tok:
+                    _amadeus_token_cache["token"] = tok
+                    _amadeus_token_cache["expires_at"] = time.time() + max(60, exp - 60)
+                    return tok
+            else:
+                logging.warning(f"Amadeus token HTTP {r.status}: {(await r.text())[:180]}")
+    except Exception as e:
+        logging.warning(f"get_amadeus_token xato: {e}")
+    return None
+
+def _parse_amadeus_offers(raw: dict, f_iata: str, t_iata: str, iso_date: str) -> list:
+    """Amadeus /v2/shopping/flight-offers javobini yagona formatga o'tkazish"""
+    y, m, d = iso_date.split("-")
+    ddmm = f"{d}{m}"
+    carriers_dict = (raw.get("dictionaries") or {}).get("carriers") or {}
+    by_flight = {}
+
+    for offer in raw.get("data") or []:
+        itins = offer.get("itineraries") or []
+        if not itins:
+            continue
+        segs = itins[0].get("segments") or []
+        if len(segs) != 1:
+            continue
+        seg = segs[0]
+        carrier = str(seg.get("carrierCode") or "").upper()
+        num = str(seg.get("number") or "").strip()
+        dep_at = str((seg.get("departure") or {}).get("at") or "")
+        arr_at = str((seg.get("arrival") or {}).get("at") or "")
+        dep_time = dep_at[11:16] if len(dep_at) >= 16 else ""
+        arr_time = arr_at[11:16] if len(arr_at) >= 16 else ""
+        dur = _parse_iso_duration(str(seg.get("duration") or itins[0].get("duration") or ""))
+
+        price_obj = offer.get("price") or {}
+        try:
+            total_val = float(price_obj.get("grandTotal") or price_obj.get("total") or 0)
+        except Exception:
+            total_val = 0.0
+        currency = str(price_obj.get("currency") or "UZS").upper()
+        # Agar Amadeus EUR/USD qaytarsa, taxminiy so'mga o'tkazamiz
+        if currency == "EUR":
+            price_uzs = int(round(total_val * 13800))
+        elif currency == "USD":
+            price_uzs = int(round(total_val * 12900))
+        else:
+            price_uzs = int(round(total_val))
+
+        airline_name = AIRLINE_NAMES.get(carrier) or carriers_dict.get(carrier, carrier).title()
+        flight_no = f"{carrier}-{num}" if carrier and num else (carrier or num)
+        buy_url = (
+            "https://booking.uzairways.com/uz/"
+            if carrier == "HY"
+            else f"https://www.aviasales.uz/search/{f_iata}{ddmm}{t_iata}1"
+        )
+
+        key = (carrier, num, dep_time)
+        if key not in by_flight or (price_uzs > 0 and (by_flight[key]["price"] == 0 or price_uzs < by_flight[key]["price"])):
+            by_flight[key] = {
+                "airline": airline_name,
+                "carrier": carrier,
+                "flight_no": flight_no,
+                "dep_time": dep_time,
+                "arr_time": arr_time,
+                "duration": dur,
+                "price": price_uzs,
+                "buy_url": buy_url,
+            }
+    return list(by_flight.values())
+
+async def fetch_amadeus_day(f_iata: str, t_iata: str, iso_date: str) -> list:
+    """Amadeus API orqali Uzbekistan Airways (HY) va boshqa ichki reyslarni olish"""
+    token = await get_amadeus_token()
+    if not token:
+        return []
+    try:
+        params = {
+            "originLocationCode": f_iata,
+            "destinationLocationCode": t_iata,
+            "departureDate": iso_date,
+            "adults": "1",
+            "nonStop": "true",
+            "currencyCode": "UZS",
+            "max": "15",
+        }
+        session = await get_http_session()
+        async with session.get(
+            f"{AMADEUS_BASE_URL}/v2/shopping/flight-offers",
+            params=params,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as r:
+            if r.status == 200:
+                raw = await r.json(content_type=None)
+                return _parse_amadeus_offers(raw, f_iata, t_iata, iso_date)
+            logging.warning(f"Amadeus offers HTTP {r.status}: {(await r.text())[:180]}")
+    except Exception as e:
+        logging.warning(f"fetch_amadeus_day xato ({f_iata}->{t_iata} {iso_date}): {e}")
+    return []
+
 async def handle_flight_details_api(request):
-    """Tanlangan kun uchun batafsil reyslar (Silk Avia + Centrum Air)"""
+    """Tanlangan kun uchun batafsil reyslar (Silk Avia + Centrum Air + Amadeus/UzAirways)"""
     try:
         b = await request.json()
         f_iata = str(b.get("from", "")).upper().strip()
@@ -2143,11 +2295,25 @@ async def handle_flight_details_api(request):
         if cached and (time.time() - cached[0]) < FLIGHTS_CACHE_TTL:
             return web.json_response({"flights": cached[1]})
 
-        silk_list, centrum_list = await asyncio.gather(
+        silk_list, centrum_list, amadeus_list = await asyncio.gather(
             fetch_silk_avia_day(f_iata, t_iata, dep),
             fetch_centrum_air_day(f_iata, t_iata, dep),
+            fetch_amadeus_day(f_iata, t_iata, dep),
         )
-        flights = sorted(silk_list + centrum_list, key=lambda x: x.get("dep_time") or "99:99")
+
+        # Dublikatlarni olib tashlash (Silk Avia va Centrum Air allaqachon olingan bo'lsa)
+        has_silk = bool(silk_list)
+        has_centrum = bool(centrum_list)
+        filtered_amadeus = []
+        for af in amadeus_list:
+            c = af.get("carrier", "")
+            if c == "UH" and has_silk:
+                continue
+            if c == "C6" and has_centrum:
+                continue
+            filtered_amadeus.append(af)
+
+        flights = sorted(silk_list + centrum_list + filtered_amadeus, key=lambda x: x.get("dep_time") or "99:99")
         if len(_flight_details_cache) > 200:
             _flight_details_cache.clear()
         _flight_details_cache[cache_key] = (time.time(), flights)
