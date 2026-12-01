@@ -1857,7 +1857,7 @@ async def handle_autobook_api(request):
 
 
 async def handle_flights_api(request):
-    """O'zbekiston ichki aviareyslari 2 oylik kalendar narxlari"""
+    """O'zbekiston ichki aviareyslari 2 oylik kalendar narxlari (har bir kunda aniq reys bilan)"""
     try:
         body = await request.json()
         f_iata = str(body.get("from", "")).upper().strip()
@@ -1871,49 +1871,90 @@ async def handle_flights_api(request):
         today = datetime.now().date()
         m1_dt = today.replace(day=1)
         m2_dt = (m1_dt + timedelta(days=32)).replace(day=1)
-        m1_str = m1_dt.strftime("%Y-%m-01")
-        m2_str = m2_dt.strftime("%Y-%m-01")
+        m1_ym = m1_dt.strftime("%Y-%m")
+        m2_ym = m2_dt.strftime("%Y-%m")
+        today_str = today.strftime("%Y-%m-%d")
 
-        cache_key = (f_iata, t_iata, m1_str)
+        cache_key = (f_iata, t_iata, m1_ym, bool(TRAVELPAYOUTS_TOKEN))
         cached = _flights_cache.get(cache_key)
         if cached and (time.time() - cached[0]) < FLIGHTS_CACHE_TTL:
             return web.json_response(cached[1])
 
-        url = (
-            f"https://explore-api.aviasales.ru/api/v1/price_matrix.json"
-            f"?origin={f_iata}&destination={t_iata}"
-            f"&depart_months[]={m1_str}&depart_months[]={m2_str}"
-            f"&currency=uzs&one_way=true&market=uz"
-        )
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept": "application/json",
-        }
-
         session = await get_http_session()
-        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
-            if r.status != 200:
-                logging.warning(f"Flights API HTTP {r.status}")
-                return web.json_response({"flights": [], "error": f"Aviabilet serveri javob bermadi (HTTP {r.status})"})
-            raw = await r.json(content_type=None)
+        by_date = {}
 
-        today_str = today.strftime("%Y-%m-%d")
-        items = []
-        if isinstance(raw, list):
-            for it in raw:
-                dep = it.get("depart_date")
-                price = int(it.get("value") or 0)
-                if not dep or price <= 0 or dep < today_str:
-                    continue
-                ddmm = f"{dep[8:10]}{dep[5:7]}"
-                items.append({
-                    "depart_date": dep,
-                    "price": price,
-                    "changes": int(it.get("number_of_changes") or 0),
-                    "buy_url": f"https://www.aviasales.uz/search/{f_iata}{ddmm}{t_iata}1",
-                })
+        if TRAVELPAYOUTS_TOKEN:
+            # Travelpayouts v3 (market=uz) — faqat aniq aviakompaniya, reys raqami va vaqti bor kunlar
+            async def _fetch_month(ym):
+                params = {
+                    "origin": f_iata,
+                    "destination": t_iata,
+                    "departure_at": ym,
+                    "direct": "true",
+                    "one_way": "true",
+                    "currency": "uzs",
+                    "market": "uz",
+                    "limit": "100",
+                    "sorting": "price",
+                    "token": TRAVELPAYOUTS_TOKEN,
+                }
+                async with session.get(
+                    "https://api.travelpayouts.com/aviasales/v3/prices_for_dates",
+                    params=params,
+                    headers={"Accept": "application/json", "X-Access-Token": TRAVELPAYOUTS_TOKEN},
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as r:
+                    if r.status == 200:
+                        return await r.json(content_type=None)
+                    return {}
 
-        items.sort(key=lambda x: x["depart_date"])
+            res1, res2 = await asyncio.gather(_fetch_month(m1_ym), _fetch_month(m2_ym))
+            for raw in (res1, res2):
+                for it in (raw.get("data") or []):
+                    dep_at = str(it.get("departure_at") or "")
+                    dep = dep_at[:10]
+                    price = int(it.get("price") or 0)
+                    if not dep or price <= 0 or dep < today_str:
+                        continue
+                    ddmm = f"{dep[8:10]}{dep[5:7]}"
+                    link = str(it.get("link") or "")
+                    buy_url = f"https://www.aviasales.uz{link}" if link.startswith("/") else f"https://www.aviasales.uz/search/{f_iata}{ddmm}{t_iata}1"
+                    if dep not in by_date or price < by_date[dep]["price"]:
+                        by_date[dep] = {
+                            "depart_date": dep,
+                            "price": price,
+                            "changes": int(it.get("transfers") or 0),
+                            "buy_url": buy_url,
+                        }
+        else:
+            # Token bo'lmasa eski ochiq price_matrix fallback
+            m1_str = m1_dt.strftime("%Y-%m-01")
+            m2_str = m2_dt.strftime("%Y-%m-01")
+            url = (
+                f"https://explore-api.aviasales.ru/api/v1/price_matrix.json"
+                f"?origin={f_iata}&destination={t_iata}"
+                f"&depart_months[]={m1_str}&depart_months[]={m2_str}"
+                f"&currency=uzs&one_way=true&market=uz"
+            )
+            async with session.get(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    return web.json_response({"flights": [], "error": f"Aviabilet serveri javob bermadi (HTTP {r.status})"})
+                raw = await r.json(content_type=None)
+            if isinstance(raw, list):
+                for it in raw:
+                    dep = it.get("depart_date")
+                    price = int(it.get("value") or 0)
+                    if not dep or price <= 0 or dep < today_str:
+                        continue
+                    ddmm = f"{dep[8:10]}{dep[5:7]}"
+                    by_date[dep] = {
+                        "depart_date": dep,
+                        "price": price,
+                        "changes": int(it.get("number_of_changes") or 0),
+                        "buy_url": f"https://www.aviasales.uz/search/{f_iata}{ddmm}{t_iata}1",
+                    }
+
+        items = sorted(by_date.values(), key=lambda x: x["depart_date"])
         if items:
             min_price = min(x["price"] for x in items)
             cheap_threshold = min_price * 1.15
@@ -1922,7 +1963,7 @@ async def handle_flights_api(request):
 
         resp_data = {
             "flights": items,
-            "months": [m1_dt.strftime("%Y-%m"), m2_dt.strftime("%Y-%m")],
+            "months": [m1_ym, m2_ym],
             "today": today_str,
             "from_code": f_iata,
             "to_code": t_iata,
@@ -2198,6 +2239,7 @@ async def fetch_travelpayouts_day(f_iata: str, t_iata: str, iso_date: str) -> li
             "direct": "true",
             "one_way": "true",
             "currency": "uzs",
+            "market": "uz",
             "limit": "30",
             "sorting": "price",
             "token": TRAVELPAYOUTS_TOKEN,
