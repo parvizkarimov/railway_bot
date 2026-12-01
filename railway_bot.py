@@ -2015,13 +2015,16 @@ async def fetch_centrum_air_day(f_iata: str, t_iata: str, iso_date: str) -> list
     flights = []
     try:
         y, m, d = iso_date.split("-")
+        dt_obj = datetime.strptime(iso_date, "%Y-%m-%d").date()
         d_slash = f"{d}/{m}/{y}"
+        d_from = (dt_obj - timedelta(days=1)).strftime("%d/%m/%Y")
+        d_to = (dt_obj + timedelta(days=1)).strftime("%d/%m/%Y")
         ddmm = f"{d}{m}"
         payload = {
             "origin": f_iata,
             "destination": t_iata,
-            "outboundDateFrom": d_slash,
-            "outboundDateTo": d_slash,
+            "outboundDateFrom": d_from,
+            "outboundDateTo": d_to,
             "currency": "UZS",
             "journeyType": "OW",
         }
