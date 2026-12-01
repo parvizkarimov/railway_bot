@@ -58,6 +58,7 @@ _rate_limit_until = 0.0
 _trains_cache: dict = {}  # {(from_code, to_code, date): (timestamp, data)}
 _flights_cache: dict = {} # {(from_iata, to_iata, month): (timestamp, data)}
 _flight_details_cache: dict = {} # {(from_iata, to_iata, date): (timestamp, list)}
+_meridian_cache = {"ts": 0.0, "data": []}
 TRAINS_CACHE_TTL = 20     # 20 soniya kesh (bir xil yo'nalishga qayta so'rov yubormaslik uchun)
 FLIGHTS_CACHE_TTL = 300   # 5 daqiqa aviabilet keshi
 API_MIN_INTERVAL = 1.5    # So'rovlar orasida kamida 1.5 soniya kutish
@@ -1988,8 +1989,101 @@ async def fetch_silk_avia_day(f_iata: str, t_iata: str, iso_date: str) -> list:
     _flight_details_cache[cache_key] = (time.time(), flights)
     return flights
 
+async def get_centrum_meridian() -> list:
+    """Centrum Air reys jadvali (qo'nish vaqtini topish uchun, 10 daqiqa kesh)"""
+    if _meridian_cache["data"] and (time.time() - _meridian_cache["ts"]) < 600:
+        return _meridian_cache["data"]
+    try:
+        session = await get_http_session()
+        async with session.get(
+            "https://centrum-air.com/api/meridian",
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            timeout=aiohttp.ClientTimeout(total=12),
+        ) as r:
+            if r.status == 200:
+                data = await r.json(content_type=None)
+                if isinstance(data, list):
+                    _meridian_cache["data"] = data
+                    _meridian_cache["ts"] = time.time()
+                    return data
+    except Exception as e:
+        logging.warning(f"get_centrum_meridian xato: {e}")
+    return _meridian_cache["data"]
+
+async def fetch_centrum_air_day(f_iata: str, t_iata: str, iso_date: str) -> list:
+    """Centrum Air (centrum-air.com/api/lowest-price) dan aniq kun reysini olish"""
+    flights = []
+    try:
+        y, m, d = iso_date.split("-")
+        d_slash = f"{d}/{m}/{y}"
+        ddmm = f"{d}{m}"
+        payload = {
+            "origin": f_iata,
+            "destination": t_iata,
+            "outboundDateFrom": d_slash,
+            "outboundDateTo": d_slash,
+            "currency": "UZS",
+            "journeyType": "OW",
+        }
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        session = await get_http_session()
+        async with session.post(
+            "https://centrum-air.com/api/lowest-price",
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=12),
+        ) as r:
+            if r.status != 200:
+                return []
+            data = await r.json(content_type=None)
+
+        if not data or not data.get("success"):
+            return []
+
+        price = int(data.get("totalPrice") or 0)
+        meridian = await get_centrum_meridian()
+
+        for fl in data.get("flights") or []:
+            dep_raw = str(fl.get("departureDate") or "")
+            # Faqat so'ralgan kunga mos reysni olamiz ("DD/MM/YYYY HH:MM")
+            if d_slash not in dep_raw:
+                continue
+            dep_time = dep_raw.split(" ")[1][:5] if " " in dep_raw else ""
+            fn_raw = str(fl.get("flightNo") or "").strip()
+            fn_digits = re.sub(r"\D", "", fn_raw).lstrip("0")
+
+            # Meridian jadvalidan qo'nish vaqtini qidiramiz
+            arr_time = ""
+            for mf in meridian:
+                if mf.get("departure") == f_iata and mf.get("arrival") == t_iata:
+                    mf_num = re.sub(r"\D", "", str(mf.get("flight") or "")).lstrip("0")
+                    if fn_digits and mf_num == fn_digits:
+                        legs = mf.get("legs") or []
+                        if legs:
+                            arr_local = str(legs[-1].get("arrival_plan_local") or "")
+                            if " " in arr_local:
+                                arr_time = arr_local.split(" ")[1][:5]
+                                break
+
+            flights.append({
+                "airline": "Centrum Air",
+                "flight_no": fn_raw or "C6",
+                "dep_time": dep_time,
+                "arr_time": arr_time,
+                "duration": "",
+                "price": price,
+                "buy_url": f"https://www.aviasales.uz/search/{f_iata}{ddmm}{t_iata}1",
+            })
+    except Exception as e:
+        logging.warning(f"fetch_centrum_air_day xato ({f_iata}->{t_iata} {iso_date}): {e}")
+    return flights
+
 async def handle_flight_details_api(request):
-    """Tanlangan kun uchun batafsil reyslar (aviakompaniya, uchish/qo'nish vaqti, reys raqami)"""
+    """Tanlangan kun uchun batafsil reyslar (Silk Avia + Centrum Air)"""
     try:
         b = await request.json()
         f_iata = str(b.get("from", "")).upper().strip()
@@ -1997,7 +2091,20 @@ async def handle_flight_details_api(request):
         dep = str(b.get("date", "")).strip()
         if f_iata not in DOMESTIC_AIRPORTS or t_iata not in DOMESTIC_AIRPORTS or not dep:
             return web.json_response({"flights": []})
-        flights = await fetch_silk_avia_day(f_iata, t_iata, dep)
+
+        cache_key = ("all", f_iata, t_iata, dep)
+        cached = _flight_details_cache.get(cache_key)
+        if cached and (time.time() - cached[0]) < FLIGHTS_CACHE_TTL:
+            return web.json_response({"flights": cached[1]})
+
+        silk_list, centrum_list = await asyncio.gather(
+            fetch_silk_avia_day(f_iata, t_iata, dep),
+            fetch_centrum_air_day(f_iata, t_iata, dep),
+        )
+        flights = sorted(silk_list + centrum_list, key=lambda x: x.get("dep_time") or "99:99")
+        if len(_flight_details_cache) > 200:
+            _flight_details_cache.clear()
+        _flight_details_cache[cache_key] = (time.time(), flights)
         return web.json_response({"flights": flights})
     except Exception as e:
         logging.exception(f"handle_flight_details_api xato: {e}")

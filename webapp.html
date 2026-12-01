@@ -2003,11 +2003,12 @@
 
             let html = detailed.map(item => {
                 const dur = item.duration ? ` <span style="font-size: 12px; font-weight: 600; color: var(--tg-hint);">(${item.duration})</span>` : '';
+                const timeStr = item.arr_time ? `${item.dep_time} → ${item.arr_time}` : (item.dep_time || '—');
                 const priceTxt = item.price > 0 ? `${item.price.toLocaleString('ru-RU')} ${i18n('avia_from_price')}` : '';
                 return `
                 <div class="avia-flight-item">
                     <div>
-                        <div style="font-size: 16px; font-weight: 800; color: var(--tg-text);">🛫 ${item.dep_time} → ${item.arr_time}${dur}</div>
+                        <div style="font-size: 16px; font-weight: 800; color: var(--tg-text);">🛫 ${timeStr}${dur}</div>
                         <div style="font-size: 13px; color: var(--tg-hint); margin: 3px 0;">${item.airline} • Reys <b>${item.flight_no}</b></div>
                         <div style="font-size: 14px; font-weight: 700; color: var(--tg-text);">${priceTxt}</div>
                     </div>
