@@ -2238,19 +2238,30 @@ async def handle_flight_details_api(request):
             fetch_travelpayouts_day(f_iata, t_iata, dep),
         )
 
-        # Dublikatlarni olib tashlash (Silk Avia va Centrum Air allaqachon olingan bo'lsa)
-        has_silk = bool(silk_list)
-        has_centrum = bool(centrum_list)
-        filtered_tp = []
-        for tf in tp_list:
-            c = tf.get("carrier", "")
-            if c == "UH" and has_silk:
-                continue
-            if c == "C6" and has_centrum:
-                continue
-            filtered_tp.append(tf)
+        # Dublikatlarni (bir xil aviakompaniya + uchish vaqti) birlashtirib, eng arzon narxni olamiz
+        merged = {}
+        for item in silk_list + centrum_list + tp_list:
+            carrier = item.get("carrier") or (
+                "UH" if item.get("airline") == "Silk Avia"
+                else ("C6" if item.get("airline") == "Centrum Air" else item.get("airline", ""))
+            )
+            key = (carrier, item.get("dep_time") or "")
+            if key not in merged:
+                merged[key] = dict(item, carrier=carrier)
+            else:
+                cur = merged[key]
+                # Eng arzon narx va unga mos buy_url ni olamiz
+                if item.get("price", 0) > 0 and (cur.get("price", 0) == 0 or item["price"] < cur["price"]):
+                    cur["price"] = item["price"]
+                    if item.get("buy_url"):
+                        cur["buy_url"] = item["buy_url"]
+                # Agar qo'nish vaqti yoki davomiyligi yo'q bo'lsa to'ldiramiz
+                if not cur.get("arr_time") and item.get("arr_time"):
+                    cur["arr_time"] = item["arr_time"]
+                if not cur.get("duration") and item.get("duration"):
+                    cur["duration"] = item["duration"]
 
-        flights = sorted(silk_list + centrum_list + filtered_tp, key=lambda x: x.get("dep_time") or "99:99")
+        flights = sorted(merged.values(), key=lambda x: x.get("dep_time") or "99:99")
         if len(_flight_details_cache) > 200:
             _flight_details_cache.clear()
         _flight_details_cache[cache_key] = (time.time(), flights)
