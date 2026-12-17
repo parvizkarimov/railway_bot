@@ -127,39 +127,54 @@ async def cookie_refresher():
         # Agar muvaffaqiyatli bo'lsa 20 daqiqa, xato bo'lsa 2 daqiqadan keyin qayta urinish
         await asyncio.sleep(1200 if ok else 120)
 
+_cookie_fail_streak = 0
+
+async def _notify_cookie_error(msg: str):
+    """Faqat ketma-ket 2 marta muvaffaqiyatsiz bo'lsa adminga xabar yuborish (qisqa tungi uzilishlarda spam qilmaslik uchun)"""
+    global _cookie_fail_streak
+    _cookie_fail_streak += 1
+    if _cookie_fail_streak >= 2:
+        await send_error_to_admin(msg)
+
 async def _refresh_cookie_http() -> bool:
-    """Playwright tarmoq xatosida (ERR_ADDRESS_UNREACHABLE/timeout) aiohttp orqali fallback"""
+    """Tezkor aiohttp orqali XSRF-TOKEN olish (Playwright fallback'dan oldin/keyin)"""
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     headers = {
         "User-Agent": ua,
         "Accept-Language": "uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7",
         "Accept": "application/json, text/plain, */*",
     }
-    try:
-        session = await get_http_session()
-        async with session.get(
-            "https://eticket.uzrailpass.uz/api/v1/csrf-token",
-            headers=headers,
-            proxy=PROXY_URL,
-            timeout=aiohttp.ClientTimeout(total=20),
-        ) as r:
-            if r.status == 200:
-                cookie_str = "; ".join([f"{k}={v.value}" for k, v in r.cookies.items()])
-                xsrf = unquote(r.cookies.get("XSRF-TOKEN").value) if "XSRF-TOKEN" in r.cookies else ""
-                if cookie_str and xsrf:
-                    _cookie_cache["cookie"] = cookie_str
-                    _cookie_cache["xsrf"] = xsrf
-                    _cookie_cache["ua"] = ua
-                    _cookie_cache["updated"] = datetime.now()
-                    logging.info("Cookie aiohttp fallback orqali muvaffaqiyatli yangilandi")
-                    return True
-            logging.warning(f"aiohttp fallback status: HTTP {r.status}")
-    except Exception as e:
-        logging.error(f"aiohttp fallback xato: {e}")
+    for attempt in range(1, 3):
+        try:
+            session = await get_http_session()
+            async with session.get(
+                "https://eticket.uzrailpass.uz/api/v1/csrf-token",
+                headers=headers,
+                proxy=PROXY_URL,
+                timeout=aiohttp.ClientTimeout(total=25),
+            ) as r:
+                if r.status == 200:
+                    cookie_str = "; ".join([f"{k}={v.value}" for k, v in r.cookies.items()])
+                    xsrf = unquote(r.cookies.get("XSRF-TOKEN").value) if "XSRF-TOKEN" in r.cookies else ""
+                    if cookie_str and xsrf:
+                        global _cookie_fail_streak
+                        _cookie_cache["cookie"] = cookie_str
+                        _cookie_cache["xsrf"] = xsrf
+                        _cookie_cache["ua"] = ua
+                        _cookie_cache["updated"] = datetime.now()
+                        _cookie_fail_streak = 0
+                        logging.info("Cookie tezkor aiohttp orqali muvaffaqiyatli yangilandi")
+                        return True
+                logging.warning(f"aiohttp cookie status (urinish {attempt}): HTTP {r.status}")
+        except Exception as e:
+            logging.warning(f"aiohttp cookie xato (urinish {attempt}): {e}")
+        if attempt == 1:
+            await asyncio.sleep(2)
     return False
 
 async def refresh_cookie():
-    """Playwright orqali yangi cookie olish (Optimallashtirilgan)"""
+    """Playwright orqali XSRF-TOKEN va __Host-tass-flow cookielarini olish"""
+    global _cookie_fail_streak
     async with _cookie_lock:
         last_status = None
         for attempt in range(1, 4):
@@ -175,8 +190,6 @@ async def refresh_cookie():
                             "--disable-setuid-sandbox",
                             "--disable-blink-features=AutomationControlled", # Anti-bot bypass
                             "--no-first-run",
-                            "--no-zygote",
-                            "--single-process"
                         ]
                     }
                     pw_proxy = get_playwright_proxy()
@@ -206,16 +219,16 @@ async def refresh_cookie():
 
                     try:
                         response = await page.goto(
-                            "https://eticket.uzrailpass.uz/api/v1/csrf-token",
+                            "https://eticket.uzrailpass.uz/uz/pages/trains-page",
                             wait_until="domcontentloaded",
-                            timeout=40000
+                            timeout=45000
                         )
                         last_status = response.status if response else None
 
                         if last_status == 403:
                             logging.warning(f"Urinish {attempt}: 403 Forbidden. IP bloklangan bo'lishi mumkin.")
                             if attempt == 3:
-                                await send_error_to_admin("Playwright: 403 Forbidden (Blok). IP manzilingiz Railway tomonidan bloklangan.")
+                                await _notify_cookie_error("Playwright: 403 Forbidden (Blok). IP manzilingiz Railway tomonidan bloklangan.")
                             await browser.close()
                             await asyncio.sleep(random.uniform(5, 10))
                             continue
@@ -224,7 +237,7 @@ async def refresh_cookie():
                             logging.warning(f"Urinish {attempt}: Railway serveri HTTP {last_status} qaytardi (vaqtinchalik nosozlik).")
                             await browser.close()
                             if attempt == 3:
-                                await send_error_to_admin(
+                                await _notify_cookie_error(
                                     f"eticket.uzrailpass.uz vaqtincha ishlamayapti (HTTP {last_status}). "
                                     f"Sayt tiklanganda cookie avtomatik yangilanadi."
                                 )
@@ -236,23 +249,23 @@ async def refresh_cookie():
                         logging.error(f"Urinish {attempt} goto xato: {e}")
                         await browser.close()
                         if attempt == 3:
-                            if await _refresh_cookie_http():
-                                return True
-                            await send_error_to_admin(f"eticket.uzrailpass.uz ga ulanishda xato (timeout/tarmoq): {e}")
+                            await _notify_cookie_error(f"eticket.uzrailpass.uz ga ulanishda xato (timeout/tarmoq): {e}")
                         else:
                             await asyncio.sleep(attempt * 3)
                         continue
 
-                    # Kuting, toki XSRF-TOKEN cookie paydo bo'lguncha (max 10 soniya)
+                    # Kuting, toki XSRF-TOKEN va __Host-tass-flow cookielari paydo bo'lguncha (max 15 soniya)
                     cookie_str = ""
                     xsrf = ""
-                    for _ in range(5):
-                        cookies = await context.cookies()
+                    has_tass = False
+                    for _ in range(15):
+                        cookies = await context.cookies("https://eticket.uzrailpass.uz")
                         cookie_str = "; ".join([f"{c['name']}={c['value']}" for c in cookies])
                         xsrf = unquote(next((c["value"] for c in cookies if c["name"].upper() == "XSRF-TOKEN"), ""))
-                        if xsrf:
+                        has_tass = any(c["name"] == "__Host-tass-flow" for c in cookies)
+                        if xsrf and has_tass:
                             break
-                        await asyncio.sleep(2)
+                        await asyncio.sleep(1)
 
                     await browser.close()
 
@@ -261,12 +274,13 @@ async def refresh_cookie():
                         _cookie_cache["xsrf"] = xsrf
                         _cookie_cache["ua"] = chosen_ua
                         _cookie_cache["updated"] = datetime.now()
-                        logging.info(f"Cookie muvaffaqiyatli yangilandi (Urinish {attempt})")
+                        _cookie_fail_streak = 0
+                        logging.info(f"Cookie muvaffaqiyatli yangilandi (Urinish {attempt}, tass_flow={has_tass})")
                         return True
                     else:
                         logging.warning(f"Urinish {attempt}: Cookie yoki XSRF topilmadi (HTTP {last_status}).")
                         if attempt == 3:
-                            await send_error_to_admin(
+                            await _notify_cookie_error(
                                 f"Cookie yoki XSRF token olinmadi (HTTP {last_status}). "
                                 f"Sayt vaqtincha nosoz yoki strukturasi o'zgargan bo'lishi mumkin."
                             )
