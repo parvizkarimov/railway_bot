@@ -58,13 +58,17 @@ _cookie_lock = asyncio.Lock()
 _api_rate_lock = asyncio.Lock()
 _last_api_req_ts = 0.0
 _rate_limit_until = 0.0
+_rate_limit_strikes = 0   # ketma-ket 429 lar soni (exponential backoff uchun)
+_user_req_pending = 0     # navbatda turgan foydalanuvchi qidiruvlari (ular checkerdan oldin o'tadi)
 _trains_cache: dict = {}  # {(from_code, to_code, date): (timestamp, data)}
 _flights_cache: dict = {} # {(from_iata, to_iata, month): (timestamp, data)}
 _flight_details_cache: dict = {} # {(from_iata, to_iata, date): (timestamp, list)}
 _meridian_cache = {"ts": 0.0, "data": []}
 TRAINS_CACHE_TTL = 20     # 20 soniya kesh (bir xil yo'nalishga qayta so'rov yubormaslik uchun)
 FLIGHTS_CACHE_TTL = 300   # 5 daqiqa aviabilet keshi
-API_MIN_INTERVAL = 1.5    # So'rovlar orasida kamida 1.5 soniya kutish
+API_MIN_INTERVAL = 1.5    # So'rovlar orasida kamida 1.5 soniya kutish (foydalanuvchi qidiruvi)
+CHECKER_MIN_INTERVAL = 4.0  # Fon checker so'rovlari orasida kamida 4 soniya (limitga urilmaslik uchun)
+STALE_CACHE_MAX_AGE = 300   # 429 bo'lganda foydalanuvchiga 5 daqiqagacha eski natijani ko'rsatamiz
 COOKIE_TTL = 1500         # 25 daqiqa
 
 # O'zbekiston ichki aeroportlari (IATA kodlari)
@@ -304,8 +308,29 @@ async def get_cookie(force=False):
     return _cookie_cache["cookie"], _cookie_cache["xsrf"]
 
 
-async def check_trains(from_code, to_code, date, _retry=0):
-    global _last_api_error, _last_api_req_ts, _rate_limit_until
+def _stale_trains(cache_key):
+    """429 paytida foydalanuvchiga ko'rsatish uchun eski (lekin juda eski bo'lmagan) natija."""
+    cached = _trains_cache.get(cache_key)
+    if cached and (time.time() - cached[0]) < STALE_CACHE_MAX_AGE:
+        return cached[1]
+    return None
+
+
+async def check_trains(from_code, to_code, date, _retry=0, background=False, allow_stale=False):
+    """background=True — fon checker (sekinroq, foydalanuvchi qidiruvlariga yo'l beradi).
+    allow_stale=True — limit (429) bo'lsa eski keshdan javob qaytarish mumkin."""
+    global _user_req_pending
+    if background or _retry > 0:
+        return await _check_trains_impl(from_code, to_code, date, _retry, background, allow_stale)
+    _user_req_pending += 1
+    try:
+        return await _check_trains_impl(from_code, to_code, date, _retry, background, allow_stale)
+    finally:
+        _user_req_pending -= 1
+
+
+async def _check_trains_impl(from_code, to_code, date, _retry=0, background=False, allow_stale=False):
+    global _last_api_error, _last_api_req_ts, _rate_limit_until, _rate_limit_strikes
     _last_api_error = ""
     cache_key = (str(from_code), str(to_code), str(date))
 
@@ -318,9 +343,21 @@ async def check_trains(from_code, to_code, date, _retry=0):
     now_ts = time.time()
     if now_ts < _rate_limit_until:
         wait_left = int(_rate_limit_until - now_ts) + 1
-        _last_api_error = f"So'rovlar limiti (429). {wait_left} soniyadan keyin qayta urinib ko'ring."
+        if allow_stale:
+            stale = _stale_trains(cache_key)
+            if stale is not None:
+                logging.info(f"check_trains: 429 cooldown — eski kesh qaytarildi {cache_key}")
+                return stale
+        _last_api_error = f"Railway sayti hozir band. {wait_left} soniyadan keyin qayta urinib ko'ring."
         logging.warning(f"check_trains: 429 cooldown faol ({wait_left}s qoldi)")
         return None
+
+    # Fon checker foydalanuvchi qidiruvlari navbatda tursa, ularni oldinga o'tkazadi
+    if background:
+        for _ in range(40):
+            if _user_req_pending <= 0:
+                break
+            await asyncio.sleep(0.25)
 
     url = "https://eticket.uzrailpass.uz/api/v3/handbook/trains/list"
     cookie, xsrf = await get_cookie()
@@ -357,13 +394,18 @@ async def check_trains(from_code, to_code, date, _retry=0):
                 return cached[1]
             if time.time() < _rate_limit_until:
                 wait_left = int(_rate_limit_until - time.time()) + 1
-                _last_api_error = f"So'rovlar limiti (429). {wait_left} soniyadan keyin qayta urinib ko'ring."
+                if allow_stale:
+                    stale = _stale_trains(cache_key)
+                    if stale is not None:
+                        return stale
+                _last_api_error = f"Railway sayti hozir band. {wait_left} soniyadan keyin qayta urinib ko'ring."
                 return None
 
-            # So'rovlar orasida kamida API_MIN_INTERVAL (1.5s) pauza
+            # So'rovlar orasida pauza: checker uchun 4s, foydalanuvchi uchun 1.5s
+            min_gap = CHECKER_MIN_INTERVAL if background else API_MIN_INTERVAL
             elapsed = time.time() - _last_api_req_ts
-            if elapsed < API_MIN_INTERVAL:
-                await asyncio.sleep(API_MIN_INTERVAL - elapsed)
+            if elapsed < min_gap:
+                await asyncio.sleep(min_gap - elapsed)
             _last_api_req_ts = time.time()
 
             session = await get_http_session()
@@ -371,8 +413,13 @@ async def check_trains(from_code, to_code, date, _retry=0):
                 status = r.status
                 if status == 200:
                     data = await r.json(content_type=None)
+                    _rate_limit_strikes = 0
                     if len(_trains_cache) > 200:
-                        _trains_cache.clear()
+                        cutoff = time.time() - STALE_CACHE_MAX_AGE
+                        for k in [k for k, v in _trains_cache.items() if v[0] < cutoff]:
+                            _trains_cache.pop(k, None)
+                        if len(_trains_cache) > 400:
+                            _trains_cache.clear()
                     _trains_cache[cache_key] = (time.time(), data)
                     return data
                 retry_after_hdr = r.headers.get("Retry-After")
@@ -381,7 +428,7 @@ async def check_trains(from_code, to_code, date, _retry=0):
         if _retry < 2:
             logging.warning(f"check_trains ulanish uzildi (retry {_retry+1}): {e}")
             await asyncio.sleep(0.5)
-            return await check_trains(from_code, to_code, date, _retry=_retry+1)
+            return await _check_trains_impl(from_code, to_code, date, _retry+1, background, allow_stale)
         _last_api_error = f"Ulanish xatosi: {type(e).__name__}"
         logging.error(f"check_trains xato: {e}")
         return None
@@ -391,20 +438,27 @@ async def check_trains(from_code, to_code, date, _retry=0):
         return None
 
     if status == 429:
-        cooldown = 45
+        _rate_limit_strikes += 1
+        base = 45
         if retry_after_hdr and retry_after_hdr.isdigit():
-            cooldown = max(15, min(int(retry_after_hdr), 120))
+            base = max(15, min(int(retry_after_hdr), 120))
+        # Ketma-ket 429 bo'lsa pauzani oshiramiz: 45 -> 90 -> 180 -> 300 (max)
+        cooldown = min(base * (2 ** (_rate_limit_strikes - 1)), 300)
         _rate_limit_until = time.time() + cooldown
-        _last_api_error = f"Ko'p so'rov yuborildi (429). {cooldown} soniyadan keyin qayta urinib ko'ring."
-        logging.warning(f"API: HTTP 429 Too Many Requests — {cooldown}s pauza. Retry-After={retry_after_hdr} | Body: {body_preview}")
+        logging.warning(f"API: HTTP 429 Too Many Requests — {cooldown}s pauza (strike {_rate_limit_strikes}). Retry-After={retry_after_hdr} | Body: {body_preview}")
+        if allow_stale:
+            stale = _stale_trains(cache_key)
+            if stale is not None:
+                return stale
+        _last_api_error = f"Railway sayti hozir band. {cooldown} soniyadan keyin qayta urinib ko'ring."
     elif status in (401, 403, 419) and _retry < 2:
         logging.warning(f"API: HTTP {status} (retry {_retry+1}) — cookie yangilanmoqda. Body: {body_preview}")
         await get_cookie(force=True)
-        return await check_trains(from_code, to_code, date, _retry=_retry+1)
+        return await _check_trains_impl(from_code, to_code, date, _retry+1, background, allow_stale)
     elif status in (502, 503, 504) and _retry < 1:
         logging.warning(f"API: HTTP {status} (vaqtinchalik nosozlik) — qayta urinilmoqda...")
         await asyncio.sleep(2)
-        return await check_trains(from_code, to_code, date, _retry=_retry+1)
+        return await _check_trains_impl(from_code, to_code, date, _retry+1, background, allow_stale)
     else:
         _last_api_error = f"API xatosi (HTTP {status})"
         logging.warning(f"API status xatosi: HTTP {status} | Body: {body_preview}")
@@ -1021,7 +1075,7 @@ async def process_subscription(sub, now):
     logging.info(f"Checking sub {sid} for user {uid} ({f_st}->{t_st}, {s_date}, reys: {s_train_num})")
     
     # API so'rovi
-    result = await check_trains(f_code, t_code, s_date)
+    result = await check_trains(f_code, t_code, s_date, background=True)
     await db("UPDATE subscriptions SET last_checked=? WHERE id=?", (now, sid))
     
     if not result:
@@ -1155,7 +1209,7 @@ async def handle_trains_api(request):
         t_code = body.get("to")
         t_date = body.get("date")
         
-        result = await check_trains(f_code, t_code, t_date)
+        result = await check_trains(f_code, t_code, t_date, allow_stale=True)
         if result is None:
             return web.json_response({"trains": [], "error": _last_api_error or "Railway serveri javob bermadi"})
         trains = parse_trains(result)
