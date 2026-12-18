@@ -14,6 +14,7 @@ from aiogram.filters import Command
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, LabeledPrice, WebAppInfo
 import json
+from collections import deque
 import re
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
@@ -68,6 +69,17 @@ TRAINS_CACHE_TTL = 20     # 20 soniya kesh (bir xil yo'nalishga qayta so'rov yub
 FLIGHTS_CACHE_TTL = 300   # 5 daqiqa aviabilet keshi
 API_MIN_INTERVAL = 1.5    # So'rovlar orasida kamida 1.5 soniya kutish (foydalanuvchi qidiruvi)
 CHECKER_MIN_INTERVAL = 4.0  # Fon checker so'rovlari orasida kamida 4 soniya (limitga urilmaslik uchun)
+
+# ---- So'rov byudjeti (eticket saytiga minutiga nechta so'rov) ----
+# Bot o'zi moslashadi: 429 kelsa byudjet 2 barobar kamayadi, 10 daqiqa muammosiz
+# ishlasa 1 taga oshadi. Shu yo'l bilan saytning haqiqiy chegarasidan pastda qoladi.
+BUDGET_START = float(os.getenv("API_BUDGET_START", "10"))   # minutiga so'rov (boshlang'ich)
+BUDGET_MIN = float(os.getenv("API_BUDGET_MIN", "3"))
+BUDGET_MAX = float(os.getenv("API_BUDGET_MAX", "20"))
+BUDGET_RAISE_AFTER = 600   # shuncha soniya 429 bo'lmasa byudjet +1
+_api_budget = BUDGET_START
+_budget_changed_ts = time.time()
+_api_req_times: deque = deque()   # oxirgi 60 soniyadagi haqiqiy so'rovlar vaqti
 STALE_CACHE_MAX_AGE = 300   # 429 bo'lganda foydalanuvchiga 5 daqiqagacha eski natijani ko'rsatamiz
 COOKIE_TTL = 1500         # 25 daqiqa
 
@@ -308,6 +320,36 @@ async def get_cookie(force=False):
     return _cookie_cache["cookie"], _cookie_cache["xsrf"]
 
 
+def _budget_wait_seconds():
+    """Fon checker byudjetdan oshmasligi uchun necha soniya kutishi kerak."""
+    now = time.time()
+    while _api_req_times and now - _api_req_times[0] > 60:
+        _api_req_times.popleft()
+    wait = 0.0
+    # 1) minutlik limit
+    if len(_api_req_times) >= int(_api_budget):
+        wait = _api_req_times[0] + 60 - now
+    # 2) so'rovlarni minut bo'ylab tekis taqsimlash
+    gap = max(60.0 / _api_budget, CHECKER_MIN_INTERVAL)
+    wait = max(wait, gap - (now - _last_api_req_ts))
+    return max(wait, 0.0)
+
+
+def _budget_on_success():
+    global _api_budget, _budget_changed_ts
+    if _api_budget < BUDGET_MAX and time.time() - _budget_changed_ts > BUDGET_RAISE_AFTER:
+        _api_budget = min(BUDGET_MAX, _api_budget + 1)
+        _budget_changed_ts = time.time()
+        logging.info(f"API byudjet oshirildi: {_api_budget:.0f} so'rov/min")
+
+
+def _budget_on_429():
+    global _api_budget, _budget_changed_ts
+    _api_budget = max(BUDGET_MIN, _api_budget / 2)
+    _budget_changed_ts = time.time()
+    logging.warning(f"API byudjet kamaytirildi: {_api_budget:.1f} so'rov/min")
+
+
 def _wait_text(seconds):
     seconds = int(seconds)
     if seconds >= 90:
@@ -359,12 +401,19 @@ async def _check_trains_impl(from_code, to_code, date, _retry=0, background=Fals
         logging.warning(f"check_trains: 429 cooldown faol ({wait_left}s qoldi)")
         return None
 
-    # Fon checker foydalanuvchi qidiruvlari navbatda tursa, ularni oldinga o'tkazadi
+    # Fon checker: avval byudjetni kutadi, foydalanuvchi qidiruvlarini oldinga o'tkazadi
     if background:
-        for _ in range(40):
-            if _user_req_pending <= 0:
+        for _ in range(600):
+            w = _budget_wait_seconds()
+            if w <= 0 and _user_req_pending <= 0:
                 break
-            await asyncio.sleep(0.25)
+            if time.time() < _rate_limit_until:
+                break
+            await asyncio.sleep(min(max(w, 0.25), 2.0))
+        # Kutish paytida boshqa so'rov shu yo'nalishni olib kelgan bo'lishi mumkin
+        cached = _trains_cache.get(cache_key)
+        if cached and (time.time() - cached[0]) < TRAINS_CACHE_TTL:
+            return cached[1]
 
     url = "https://eticket.uzrailpass.uz/api/v3/handbook/trains/list"
     cookie, xsrf = await get_cookie()
@@ -408,12 +457,12 @@ async def _check_trains_impl(from_code, to_code, date, _retry=0, background=Fals
                 _last_api_error = f"Railway sayti hozir band. {_wait_text(wait_left)} keyin qayta urinib ko'ring."
                 return None
 
-            # So'rovlar orasida pauza: checker uchun 4s, foydalanuvchi uchun 1.5s
-            min_gap = CHECKER_MIN_INTERVAL if background else API_MIN_INTERVAL
+            # So'rovlar orasida minimal pauza (byudjet yuqorida, lockdan oldin kutilgan)
             elapsed = time.time() - _last_api_req_ts
-            if elapsed < min_gap:
-                await asyncio.sleep(min_gap - elapsed)
+            if elapsed < API_MIN_INTERVAL:
+                await asyncio.sleep(API_MIN_INTERVAL - elapsed)
             _last_api_req_ts = time.time()
+            _api_req_times.append(_last_api_req_ts)
 
             session = await get_http_session()
             async with session.post(url, json=payload, headers=headers, proxy=PROXY_URL, timeout=aiohttp.ClientTimeout(total=30)) as r:
@@ -421,6 +470,7 @@ async def _check_trains_impl(from_code, to_code, date, _retry=0, background=Fals
                 if status == 200:
                     data = await r.json(content_type=None)
                     _rate_limit_strikes = 0
+                    _budget_on_success()
                     if len(_trains_cache) > 200:
                         cutoff = time.time() - STALE_CACHE_MAX_AGE
                         for k in [k for k, v in _trains_cache.items() if v[0] < cutoff]:
@@ -446,6 +496,7 @@ async def _check_trains_impl(from_code, to_code, date, _retry=0, background=Fals
 
     if status == 429:
         _rate_limit_strikes += 1
+        _budget_on_429()
         if retry_after_hdr and retry_after_hdr.strip().isdigit():
             # Sayt aytgan vaqtni to'liq hurmat qilamiz — erta urinish blokni uzaytiradi
             cooldown = max(15, min(int(retry_after_hdr.strip()), 3600))
@@ -1078,12 +1129,15 @@ async def del_sub(cb: types.CallbackQuery):
     await cb.message.edit_text("✅ Kuzatuv o'chirildi.")
 
 # ---- Checker Logic ----
-async def process_subscription(sub, now):
+_NOT_FETCHED = object()
+
+async def process_subscription(sub, now, result=_NOT_FETCHED):
     sid, uid, f_st, t_st, f_code, t_code, s_date, s_interval, s_prefs, s_max_p, s_train_num, s_auto_book = sub
     logging.info(f"Checking sub {sid} for user {uid} ({f_st}->{t_st}, {s_date}, reys: {s_train_num})")
     
-    # API so'rovi
-    result = await check_trains(f_code, t_code, s_date, background=True)
+    # API so'rovi (checker bir xil yo'nalish uchun bitta so'rov yuborib, natijani beradi)
+    if result is _NOT_FETCHED:
+        result = await check_trains(f_code, t_code, s_date, background=True)
     await db("UPDATE subscriptions SET last_checked=? WHERE id=?", (now, sid))
     
     if not result:
@@ -1162,19 +1216,17 @@ async def process_subscription(sub, now):
     else:
         logging.info(f"Sub {sid}: Bo'sh joy topilmadi")
 
+def _norm_date(d):
+    if d and '-' not in d and '.' in d:  # DD.MM.YYYY -> YYYY-MM-DD
+        p = d.split('.')
+        return f"{p[2]}-{p[1]}-{p[0]}"
+    return d or ""
+
+
 async def checker():
+    """Fon tekshiruv: bir xil yo'nalish+sana bo'lgan kuzatuvlar uchun BITTA so'rov,
+    so'rovlar byudjet ichida, Premium va yaqin sanalar navbatda birinchi."""
     await asyncio.sleep(10)
-    # 429 rate-limit oldini olish uchun so'rovlarni ketma-ket (1 tadan) yuboramiz
-    sem = asyncio.Semaphore(1)
-
-    async def throttled_process(sub, now):
-        if time.time() < _rate_limit_until:
-            return
-        async with sem:
-            if time.time() < _rate_limit_until:
-                return
-            await process_subscription(sub, now)
-
     while True:
         try:
             if time.time() < _rate_limit_until:
@@ -1183,24 +1235,45 @@ async def checker():
 
             now = int(time.time())
             subs = await db("SELECT id, user_id, from_st, to_st, from_code, to_code, date, check_interval, preferred_seats, max_price, train_num, auto_book FROM subscriptions WHERE is_active=1 AND (last_checked + check_interval) <= ?", (now,), fetch=True)
-            
+
             if subs:
-                tasks = []
+                today = datetime.now().strftime("%Y-%m-%d")
+                groups = {}
+                premium_cache = {}
                 for sub in subs:
-                    # Muddatni tekshirish (YYYY-MM-DD vs YYYY-MM-DD)
-                    sub_date = sub[6]
-                    if '-' not in sub_date and '.' in sub_date: # DD.MM.YYYY -> YYYY-MM-DD
-                        p = sub_date.split('.')
-                        sub_date = f"{p[2]}-{p[1]}-{p[0]}"
-                    
-                    if sub_date < datetime.now().strftime("%Y-%m-%d"):
+                    sub_date = _norm_date(sub[6])
+                    if sub_date < today:
                         await db("UPDATE subscriptions SET is_active=0 WHERE id=?", (sub[0],))
                         continue
-                    tasks.append(throttled_process(sub, now))
-                
-                if tasks:
-                    await asyncio.gather(*tasks)
-                    
+                    uid = sub[1]
+                    if uid not in premium_cache:
+                        try:
+                            premium_cache[uid] = (await is_user_premium(uid))[0]
+                        except Exception:
+                            premium_cache[uid] = False
+                    key = (str(sub[4]), str(sub[5]), str(sub[6]))
+                    g = groups.setdefault(key, {"subs": [], "premium": False, "date": sub_date})
+                    g["subs"].append(sub)
+                    g["premium"] = g["premium"] or premium_cache[uid]
+
+                # Navbat: Premium birinchi, keyin eng yaqin sana
+                order = sorted(groups.items(), key=lambda kv: (not kv[1]["premium"], kv[1]["date"]))
+                if order:
+                    logging.info(f"Checker: {sum(len(g['subs']) for _, g in order)} ta kuzatuv -> {len(order)} ta so'rov (byudjet {_api_budget:.0f}/min)")
+
+                for (f_code, t_code, s_date), g in order:
+                    if time.time() < _rate_limit_until:
+                        break
+                    result = await check_trains(f_code, t_code, s_date, background=True)
+                    if result is None and time.time() < _rate_limit_until:
+                        # 429 — bu guruhni keyingi safar tekshiramiz (last_checked yangilanmaydi)
+                        break
+                    for sub in g["subs"]:
+                        try:
+                            await process_subscription(sub, now, result=result)
+                        except Exception as e:
+                            logging.error(f"Sub {sub[0]} qayta ishlashda xato: {e}")
+
         except Exception as e:
             logging.error(f"Checker error: {e}")
         await asyncio.sleep(5)
