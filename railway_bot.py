@@ -320,6 +320,36 @@ async def get_cookie(force=False):
     return _cookie_cache["cookie"], _cookie_cache["xsrf"]
 
 
+RATE_STATE_PATH = os.path.join(os.path.dirname(DB_PATH) or ".", "rate_state.json")
+
+
+def _save_rate_state():
+    """429 holatini diskka yozamiz — restart/deploydan keyin ham bot sayt aytgan vaqtni kutadi."""
+    try:
+        with open(RATE_STATE_PATH, "w") as f:
+            json.dump({"until": _rate_limit_until, "strikes": _rate_limit_strikes, "budget": _api_budget}, f)
+    except Exception as e:
+        logging.warning(f"rate_state saqlanmadi: {e}")
+
+
+def _load_rate_state():
+    global _rate_limit_until, _rate_limit_strikes, _api_budget
+    try:
+        with open(RATE_STATE_PATH) as f:
+            st = json.load(f)
+        _rate_limit_until = float(st.get("until", 0))
+        _rate_limit_strikes = int(st.get("strikes", 0))
+        _api_budget = max(BUDGET_MIN, min(BUDGET_MAX, float(st.get("budget", BUDGET_START))))
+        left = int(_rate_limit_until - time.time())
+        if left > 0:
+            logging.warning(f"Restartdan oldingi 429 blok davom etmoqda: yana {left}s so'rov yuborilmaydi")
+        logging.info(f"rate_state yuklandi: byudjet {_api_budget:.0f}/min")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logging.warning(f"rate_state o'qilmadi: {e}")
+
+
 def _budget_wait_seconds():
     """Fon checker byudjetdan oshmasligi uchun necha soniya kutishi kerak."""
     now = time.time()
@@ -340,6 +370,7 @@ def _budget_on_success():
     if _api_budget < BUDGET_MAX and time.time() - _budget_changed_ts > BUDGET_RAISE_AFTER:
         _api_budget = min(BUDGET_MAX, _api_budget + 1)
         _budget_changed_ts = time.time()
+        _save_rate_state()
         logging.info(f"API byudjet oshirildi: {_api_budget:.0f} so'rov/min")
 
 
@@ -469,7 +500,9 @@ async def _check_trains_impl(from_code, to_code, date, _retry=0, background=Fals
                 status = r.status
                 if status == 200:
                     data = await r.json(content_type=None)
-                    _rate_limit_strikes = 0
+                    if _rate_limit_strikes:
+                        _rate_limit_strikes = 0
+                        _save_rate_state()
                     _budget_on_success()
                     if len(_trains_cache) > 200:
                         cutoff = time.time() - STALE_CACHE_MAX_AGE
@@ -504,6 +537,7 @@ async def _check_trains_impl(from_code, to_code, date, _retry=0, background=Fals
             # Retry-After yo'q bo'lsa: 45 -> 90 -> 180 -> 300 (max)
             cooldown = min(45 * (2 ** (_rate_limit_strikes - 1)), 300)
         _rate_limit_until = time.time() + cooldown
+        _save_rate_state()
         logging.warning(f"API: HTTP 429 Too Many Requests — {cooldown}s pauza (strike {_rate_limit_strikes}). Retry-After={retry_after_hdr} | Body: {body_preview}")
         if allow_stale:
             stale = _stale_trains(cache_key)
@@ -2602,6 +2636,7 @@ async def main():
     )
     await init_db()
     await start_webserver()
+    _load_rate_state()
     asyncio.create_task(cookie_refresher())
     asyncio.create_task(checker())
     await send_error_to_admin("🚀 *Bot ishga tushdi!*")
