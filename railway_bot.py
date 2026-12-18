@@ -308,6 +308,13 @@ async def get_cookie(force=False):
     return _cookie_cache["cookie"], _cookie_cache["xsrf"]
 
 
+def _wait_text(seconds):
+    seconds = int(seconds)
+    if seconds >= 90:
+        return f"{(seconds + 59) // 60} daqiqadan"
+    return f"{seconds} soniyadan"
+
+
 def _stale_trains(cache_key):
     """429 paytida foydalanuvchiga ko'rsatish uchun eski (lekin juda eski bo'lmagan) natija."""
     cached = _trains_cache.get(cache_key)
@@ -348,7 +355,7 @@ async def _check_trains_impl(from_code, to_code, date, _retry=0, background=Fals
             if stale is not None:
                 logging.info(f"check_trains: 429 cooldown — eski kesh qaytarildi {cache_key}")
                 return stale
-        _last_api_error = f"Railway sayti hozir band. {wait_left} soniyadan keyin qayta urinib ko'ring."
+        _last_api_error = f"Railway sayti hozir band. {_wait_text(wait_left)} keyin qayta urinib ko'ring."
         logging.warning(f"check_trains: 429 cooldown faol ({wait_left}s qoldi)")
         return None
 
@@ -398,7 +405,7 @@ async def _check_trains_impl(from_code, to_code, date, _retry=0, background=Fals
                     stale = _stale_trains(cache_key)
                     if stale is not None:
                         return stale
-                _last_api_error = f"Railway sayti hozir band. {wait_left} soniyadan keyin qayta urinib ko'ring."
+                _last_api_error = f"Railway sayti hozir band. {_wait_text(wait_left)} keyin qayta urinib ko'ring."
                 return None
 
             # So'rovlar orasida pauza: checker uchun 4s, foydalanuvchi uchun 1.5s
@@ -439,18 +446,19 @@ async def _check_trains_impl(from_code, to_code, date, _retry=0, background=Fals
 
     if status == 429:
         _rate_limit_strikes += 1
-        base = 45
-        if retry_after_hdr and retry_after_hdr.isdigit():
-            base = max(15, min(int(retry_after_hdr), 120))
-        # Ketma-ket 429 bo'lsa pauzani oshiramiz: 45 -> 90 -> 180 -> 300 (max)
-        cooldown = min(base * (2 ** (_rate_limit_strikes - 1)), 300)
+        if retry_after_hdr and retry_after_hdr.strip().isdigit():
+            # Sayt aytgan vaqtni to'liq hurmat qilamiz — erta urinish blokni uzaytiradi
+            cooldown = max(15, min(int(retry_after_hdr.strip()), 3600))
+        else:
+            # Retry-After yo'q bo'lsa: 45 -> 90 -> 180 -> 300 (max)
+            cooldown = min(45 * (2 ** (_rate_limit_strikes - 1)), 300)
         _rate_limit_until = time.time() + cooldown
         logging.warning(f"API: HTTP 429 Too Many Requests — {cooldown}s pauza (strike {_rate_limit_strikes}). Retry-After={retry_after_hdr} | Body: {body_preview}")
         if allow_stale:
             stale = _stale_trains(cache_key)
             if stale is not None:
                 return stale
-        _last_api_error = f"Railway sayti hozir band. {cooldown} soniyadan keyin qayta urinib ko'ring."
+        _last_api_error = f"Railway sayti hozir band. {_wait_text(cooldown)} keyin qayta urinib ko'ring."
     elif status in (401, 403, 419) and _retry < 2:
         logging.warning(f"API: HTTP {status} (retry {_retry+1}) — cookie yangilanmoqda. Body: {body_preview}")
         await get_cookie(force=True)
