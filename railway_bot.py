@@ -101,7 +101,8 @@ _http_session: aiohttp.ClientSession | None = None
 async def get_http_session() -> aiohttp.ClientSession:
     global _http_session
     if _http_session is None or _http_session.closed:
-        _http_session = aiohttp.ClientSession()
+        connector = aiohttp.TCPConnector(force_close=bool(PROXY_URL), enable_cleanup_closed=True)
+        _http_session = aiohttp.ClientSession(connector=connector)
     return _http_session
 
 # webapp.html ni xotirada saqlash (diskdan har safar o'qilmaydi)
@@ -376,6 +377,14 @@ async def check_trains(from_code, to_code, date, _retry=0):
                     return data
                 retry_after_hdr = r.headers.get("Retry-After")
                 body_preview = (await r.text())[:200]
+    except (aiohttp.ServerDisconnectedError, aiohttp.ClientConnectionError) as e:
+        if _retry < 2:
+            logging.warning(f"check_trains ulanish uzildi (retry {_retry+1}): {e}")
+            await asyncio.sleep(0.5)
+            return await check_trains(from_code, to_code, date, _retry=_retry+1)
+        _last_api_error = f"Ulanish xatosi: {type(e).__name__}"
+        logging.error(f"check_trains xato: {e}")
+        return None
     except Exception as e:
         _last_api_error = f"Ulanish xatosi: {type(e).__name__}"
         logging.error(f"check_trains xato: {e}")
